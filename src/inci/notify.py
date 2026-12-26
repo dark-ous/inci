@@ -81,6 +81,8 @@ def render_text(incident: Incident) -> str:
         lines += ["", f"Marked {incident.verdict} by a person{note}"]
     if incident.pull:
         lines += ["", f"Draft pull request: {incident.pull}"]
+    elif incident.draft:
+        lines += ["", f"No draft pull request: {incident.draft}"]
     return "\n".join([*lines, "", embed["footer"]["text"]])
 
 
@@ -88,7 +90,9 @@ class Notifier:
     def __init__(self, settings: Settings, redact: Redactor, client: httpx2.Client | None = None):
         self._url = settings.discord_webhook_url.get_secret_value()
         self._reactions = bool(settings.discord_bot_token.get_secret_value())
-        self._can_draft = bool(settings.github_repo and settings.source_dir)
+        # When drafts are automatic, an announcement follows, so there is nothing to suggest.
+        automatic = settings.auto_pr and settings.can_draft
+        self._can_draft = bool(settings.github_repo and settings.source_dir) and not automatic
         self._redact = redact
         self._client = client or httpx2.Client(timeout=15)
 
@@ -115,6 +119,15 @@ class Notifier:
             return self._post(discord_payload(incident, self._hint(incident)))
         print(render_text(incident), flush=True)
         return None
+
+    def send_pull(self, incident_id: int, url: str) -> None:
+        text = f"Draft pull request for #{incident_id}: {url}\nReview it before merging."
+        if self._url:
+            self._post(
+                {"username": "Inci", "content": text, "allowed_mentions": {"parse": []}},
+            )
+        else:
+            print(text, flush=True)
 
     def send_test(self) -> tuple[str, str] | None:
         return self._post({"username": "Inci", "content": "Inci is connected."})

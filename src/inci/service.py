@@ -10,11 +10,22 @@ from typing import TypeVar
 
 import httpx2
 
-from .agent import SYSTEM, Diagnosis, Ignored, investigate, tool_specs
+from .agent import SUBMIT, SYSTEM, Diagnosis, Ignored, investigate, tool_specs
 from .config import Settings
 from .containers import container_watchers
 from .detector import ErrorEvent, LineReader
 from .feedback import Reactions
+from .fixer import (
+    DECLINE,
+    FIX_SYSTEM,
+    PROPOSE,
+    Change,
+    Declined,
+    propose,
+    pull_text,
+    worth_drafting,
+)
+from .github import GitHub, GitHubError
 from .llm import LLMError, Session, start_session
 from .notify import Notifier, NotifyError
 from .redact import Redactor
@@ -43,6 +54,7 @@ class Service:
         store: Store,
         notifier: Notifier | None = None,
         session_factory: Callable[..., Session] = start_session,
+        connect: Callable[[Settings], GitHub] = GitHub,
     ):
         self.settings = settings
         self.store = store
@@ -56,6 +68,7 @@ class Service:
         self.notifier = notifier or Notifier(settings, self.redact)
         self.reactions = Reactions(settings, store)
         self._session_factory = session_factory
+        self._connect = connect
         self._stop = threading.Event()
         self._asking = False
         self._resting: dict[str, float] = {}
@@ -119,9 +132,13 @@ class Service:
                 self.store.retry_later(incident)
             else:
                 self.store.set_sent(incident.id)
+                if self.settings.auto_pr and self.settings.can_draft and worth_drafting(incident):
+                    self.store.queue_draft(incident.id)
                 if sent and (incident.result or {}).get("report"):
                     self.store.save_alert(incident.id, *sent)
         self.reactions.poll()
+        if incident := self.store.next_draft():
+            self._draft(incident)
 
     def _new_reader(self, source: str, identity: str = "") -> LineReader:
         on_line = self._buffer.add if self._buffer else None
@@ -171,6 +188,52 @@ class Service:
             return replace(found, model=model) if isinstance(found, Diagnosis) else found
 
         return self._ask(self.settings.model, use)
+
+    def propose_fix(self, incident: Incident, github: GitHub) -> Change:
+        rules = self.rules.text()
+        tools = [t for t in tool_specs(self.toolbox) if t.name != SUBMIT.name]
+        tools += [PROPOSE, DECLINE]
+        system, folder = with_rules(FIX_SYSTEM, rules), self.settings.github_folder
+
+        def use(model: str) -> Change:
+            session = self._session_factory(self.settings, system, tools, model)
+            steps = self.settings.max_steps
+            return propose(session, self.toolbox, self.redact, incident, github, folder, steps)
+
+        return self._ask(self.settings.model, use)
+
+    def _draft(self, incident: Incident) -> None:
+        """Open a draft pull request without being asked. Tried once for each incident."""
+        if not worth_drafting(incident):
+            outcome = "the diagnosis was marked wrong"
+        elif self.store.has_pull(incident.fingerprint):
+            outcome = "this error already has a pull request"
+        elif not self.store.try_use_pull(self.settings.max_prs_per_day):
+            outcome = "daily pull request limit reached"
+        else:
+            outcome = self._open_draft(incident)
+        self.store.finish_draft(incident.id, self.redact(outcome))
+        log.info("incident %d pull request: %s", incident.id, self.redact(outcome))
+
+    def _open_draft(self, incident: Incident) -> str:
+        try:
+            github = self._connect(self.settings)
+            change = self.propose_fix(incident, github)
+            text = pull_text(change, incident, self.redact, unseen=True, public=not github.private)
+            url = github.open_draft(incident.id, change.after, *text)
+        except Declined as reason:
+            return f"no code change needed: {reason}"
+        except (GitHubError, LLMError) as error:
+            return f"failed: {error}"
+        except Exception as error:  # one bad draft must not stop the watcher
+            log.exception("drafting for incident %d failed", incident.id)
+            return f"failed: {type(error).__name__}"
+        self.store.save_pull(incident.id, url)
+        try:
+            self.notifier.send_pull(incident.id, url)
+        except NotifyError as error:
+            log.warning("pull request for incident %d not announced: %s", incident.id, error)
+        return "opened"
 
     def _investigate(self, incident: Incident) -> None:
         if not self.store.try_use_investigation(self.settings.max_investigations_per_day):

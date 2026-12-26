@@ -36,6 +36,7 @@ class GitHub:
         about = self._call("GET", "")
         self.base = about["default_branch"]
         self.private = about["private"]
+        self.can_push = about.get("permissions", {}).get("push", False)
         ref = self._call("GET", f"/git/ref/heads/{quote(self.base)}")
         self.commit = ref["object"]["sha"]
         tree = self._call("GET", f"/git/trees/{self.commit}?recursive=1")

@@ -11,17 +11,17 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from .agent import Ignored, tool_specs
+from .agent import Ignored
 from .config import Settings
 from .containers import ContainerError
 from .detector import Detector
 from .feedback import FeedbackError, Reactions, stats
-from .fixer import DECLINE, FIX_SYSTEM, PROPOSE, Declined, printable, propose, pull_text
+from .fixer import Declined, printable, pull_text
 from .github import GitHub, GitHubError
 from .llm import LLMError, start_session
 from .notify import Notifier, NotifyError, render_text
 from .redact import Redactor
-from .rules import RulesError, read_rules, with_rules
+from .rules import RulesError, read_rules
 from .service import Service, result_of
 from .store import Store
 
@@ -109,6 +109,18 @@ def check(settings: Settings, live: bool) -> int:
                 show("warn", f"no .md files with rules in {settings.rules_dir}")
             if settings.reading == "rules":
                 show("warn", "your rules can only add new alerts with INCI_READING=both or agent")
+    if settings.github_repo and settings.github_token.get_secret_value():
+        try:
+            github = GitHub(settings)
+            show("ok", f"can read {github.repo} on GitHub")
+            if not github.can_push:
+                show("FAIL", "the GitHub token cannot write to this repository")
+            if not settings.source_dir:
+                show("warn", "pull requests also need INCI_SOURCE_DIR")
+            elif settings.auto_pr:
+                show("ok", "draft pull requests are opened automatically")
+        except GitHubError as error:
+            show("FAIL", str(error))
     folder = settings.db_path.resolve().parent
     writable = os.access(folder, os.W_OK)
     show("ok" if writable else "FAIL", f"state folder {folder}")
@@ -215,21 +227,11 @@ def draft_pull(settings: Settings, incident_id: int) -> int:
     if incident.verdict == "wrong":
         return stop("This diagnosis is marked wrong, so a fix based on it would be too.")
 
-    service = Service(settings, store)
-    tools = [t for t in tool_specs(service.toolbox) if t.name != "submit_report"]
-    system = with_rules(FIX_SYSTEM, service.rules.text())
+    service = Service(settings, store, session_factory=start_session)
     try:
         github = GitHub(settings)
         print(f"Working on a fix for incident {incident_id}...", flush=True)
-        change = propose(
-            start_session(settings, system, [*tools, PROPOSE, DECLINE]),
-            service.toolbox,
-            service.redact,
-            incident,
-            github,
-            settings.github_folder,
-            settings.max_steps,
-        )
+        change = service.propose_fix(incident, github)
     except Declined as reason:
         print(printable(f"No code change proposed: {reason}"))
         return 0

@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     github_folder: str = Field("", validation_alias="INCI_GITHUB_FOLDER")
     github_token: SecretStr = Field(SecretStr(""), validation_alias="INCI_GITHUB_TOKEN")
 
+    auto_pr: bool = Field(True, validation_alias="INCI_AUTO_PR")
+    max_prs_per_day: int = Field(5, ge=0, validation_alias="INCI_MAX_PRS_PER_DAY")
+
     docker_url: str = Field("http://127.0.0.1:9375", validation_alias="INCI_DOCKER_URL")
     docker_containers: str = Field("", validation_alias="INCI_DOCKER_CONTAINERS")
     k8s_pods: str = Field("", validation_alias="INCI_K8S_PODS")
@@ -109,6 +112,10 @@ class Settings(BaseSettings):
     @property
     def model(self) -> str:
         return self.model_override or DEFAULT_MODELS[self.provider]
+
+    @property
+    def can_draft(self) -> bool:
+        return bool(self.github_repo and self.source_dir and self.github_token.get_secret_value())
 
     @property
     def backup_model(self) -> str:

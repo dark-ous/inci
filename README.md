@@ -96,8 +96,9 @@ their folder:
 
 <p align="center"><img src="docs/media/alert.png" alt="An alert with the root cause, evidence, suggested fix and confidence" width="760" /></p>
 
-- **Draft pull requests, when you ask.** `inci pr 12` proposes a small fix, shows the exact
-  diff, and opens a draft on GitHub only after you say yes.
+- **Draft pull requests.** Once you connect a repository, Inci opens a draft with a small fix
+  when it is sure of the cause and code can solve it. Nothing is merged without you. Prefer to
+  approve first? Set `INCI_AUTO_PR=off` and run `inci pr 12`.
 - **Discord alerts**, retried until delivered, even after a restart.
 - **Still alerts without a diagnosis** if the model is down or the daily limit is reached.
 - **A backup model** takes over when the main one is overloaded, slow or out of quota.
@@ -152,7 +153,7 @@ Without a Discord webhook, the report is printed in terminal 1.
 | `inci incidents` | List recent incidents, or show one by number |
 | `inci feedback 12 right` | Say if a diagnosis was `right` or `wrong`, with an optional note |
 | `inci stats` | Show how often diagnoses were right |
-| `inci pr 12` | Draft a pull request with a fix, after you approve the diff |
+| `inci pr 12` | Draft a pull request yourself, after you approve the diff |
 
 To run it for real, follow **[the VPS guide](docs/DEPLOY.md)**. It takes one install script and
 sets up a locked-down systemd service.
@@ -171,8 +172,8 @@ sets up a locked-down systemd service.
 | Secrets reach the model or Discord | Common credentials and emails are masked, and secret-looking files are refused |
 | Instructions planted in logs | Log text is marked as untrusted, tools are allowlisted, and a person applies every fix |
 | Container access is too powerful | No Docker socket and no `kubectl`. Docker goes through a filter that allows only listing containers and reading logs; Kubernetes uses an account that cannot see secrets or change anything |
-| A bad or malicious code change | Pull requests are drafted only when you run `inci pr`, and sent only after you approve the diff. Changes are small, and hidden files such as `.github` are off limits |
-| Log data in a public repository | Pull requests leave out the log lines, and you see the full text first |
+| A bad or malicious code change | Pull requests are always drafts, so a person merges them. Changes are small, and hidden files such as `.github` are off limits. Automatic drafts skip your CI, so unreviewed code does not run there |
+| Log data in a public repository | Pull requests leave out the log lines. Automatic ones in a public repository leave out the root cause as well |
 | Runaway cost | Daily limits for investigations and AI readings, a step limit and grouping |
 
 Masking works by pattern, so it cannot catch every secret. Log excerpts and source code are
@@ -194,7 +195,7 @@ Results are not published yet.
 ## Limits
 
 - It does not read journald.
-- `inci pr` does not run the code it proposes. Your tests and your review do that.
+- Inci does not run the code it proposes. Your tests and your review do that.
 - Your `.md` rules are followed by a model, so they are not a guarantee. Test important ones.
 - In `agent` mode, an error waits for the next reading. Use `both` for instant alerts.
 - Container logs are checked every 5 seconds. A pod that is deleted between two checks can take
