@@ -62,6 +62,28 @@ Set `INCI_READING` in `.env`:
 
 Similar lines are grouped before the model reads them, and readings have their own daily limit.
 
+### It follows your rules
+
+Write rules in plain English, in as many `.md` files as you like, and set `INCI_RULES_DIR` to
+their folder:
+
+```markdown
+## Always report
+- Payments that are declined several times in a row, even if they are logged as INFO.
+
+## Never report
+- Errors caused only by health checks to `/health`.
+
+## When you investigate
+- Check the newest commits first.
+```
+
+- **No restart needed.** The files are read again each time. Start from [the example](rules/example.md).
+- **Ignoring needs a reason.** The agent must quote your rule, and code checks that the quote is
+  real. `inci incidents` still lists what was ignored, and why.
+- **New kinds of alerts need the AI reader** (`both` or `agent`). In `rules` mode the built-in
+  detector decides what to look at, and your files can only ignore errors or guide the agent.
+
 ### It has to prove what it says
 
 <p align="center"><img src="docs/media/evidence.png" alt="Two quotes marked Verified and one invented quote marked Removed" width="760" /></p>
@@ -153,6 +175,7 @@ Results are not published yet.
 ## Limits
 
 - It does not read journald.
+- Your `.md` rules are followed by a model, so they are not a guarantee. Test important ones.
 - In `agent` mode, an error waits for the next reading. Use `both` for instant alerts.
 - Container logs are checked every 5 seconds. A pod that is deleted between two checks can take
   its last lines with it.

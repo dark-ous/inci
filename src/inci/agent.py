@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .llm import LLMError, Session, ToolResult, ToolSpec
 from .redact import Redactor
+from .rules import find_rule
 from .store import Incident
 from .tools import Toolbox, clean_schema
 
@@ -65,8 +66,25 @@ class Diagnosis:
 SUBMIT = ToolSpec("submit_report", "Submit the final report.", clean_schema(Report))
 
 
-def tool_specs(toolbox: Toolbox) -> list[ToolSpec]:
-    return [ToolSpec(t.name, t.description, t.schema) for t in toolbox.tools.values()] + [SUBMIT]
+class IgnoreArgs(BaseModel):
+    rule: str = Field(description="The owner's rule that says to ignore this, copied exactly")
+
+
+@dataclass(frozen=True)
+class Ignored:
+    rule: str
+
+
+IGNORE = ToolSpec(
+    "ignore_incident",
+    "Finish without an alert. Only when an owner's rule clearly says not to report this error.",
+    clean_schema(IgnoreArgs),
+)
+
+
+def tool_specs(toolbox: Toolbox, rules: str = "") -> list[ToolSpec]:
+    specs = [ToolSpec(t.name, t.description, t.schema) for t in toolbox.tools.values()]
+    return [*specs, SUBMIT, IGNORE] if rules else [*specs, SUBMIT]
 
 
 def _squash(text: str) -> str:
@@ -97,7 +115,8 @@ def investigate(
     incident: Incident,
     previous: list[Incident],
     max_steps: int,
-) -> Diagnosis:
+    rules: str = "",
+) -> Diagnosis | Ignored:
     briefing = redact(_briefing(incident, previous))
     seen = [_squash(redact(incident.text))]
     text, results = briefing, []
@@ -112,6 +131,12 @@ def investigate(
         output_tokens += turn.output_tokens
         text, results = "", []
         for call in turn.calls:
+            if rules and call.name == IGNORE.name:
+                if rule := find_rule(str(call.arguments.get("rule", "")), rules):
+                    return Ignored(rule)
+                message = "That is not in the owner's rules. Copy the rule exactly, or report."
+                results.append(ToolResult(call, message, True))
+                continue
             if call.name != SUBMIT.name:
                 output, failed = toolbox.run(call.name, call.arguments)
                 log.info("incident %s: %s%s", incident.id, call.name, " (error)" if failed else "")

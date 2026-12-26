@@ -125,6 +125,14 @@ Each reading sends at most about 60,000 characters. `INCI_SCAN_MINUTES`,
 `INCI_MAX_SCANS_PER_DAY` and `INCI_SCAN_MODEL` (a cheaper model just for reading) control the
 cost.
 
+## Your own rules
+
+The installer creates `/etc/inci/rules/example.md`. Edit it, or add more `.md` files, then set
+`INCI_RULES_DIR=/etc/inci/rules` in `/etc/inci/inci.env` and restart Inci once. Later edits to
+the files apply on their own. Do not put passwords in them, because they are sent to the model.
+
+Keep the folder writable by root only: whoever can edit it can silence alerts.
+
 ## Know when the server itself is down
 
 Inci cannot report its own server dying. Create a free check at a service such as
