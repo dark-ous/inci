@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from inci.redact import Redactor
@@ -29,3 +31,11 @@ def test_masks_own_credentials_and_keeps_context():
 def test_leaves_ordinary_errors_alone():
     line = "sqlite3.OperationalError: no such table: orders"
     assert Redactor()(line) == line
+
+
+@pytest.mark.parametrize("unit", ["x", "a-", "token", "a.b@", "://a:", "eyJ.", " ", "password= "])
+def test_huge_lines_are_fast(unit):
+    text = unit * (200_000 // len(unit))
+    started = time.perf_counter()
+    Redactor()(text)
+    assert time.perf_counter() - started < 2

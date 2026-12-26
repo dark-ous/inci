@@ -1,6 +1,7 @@
 """Remove credentials and email addresses before text leaves the server.
 
 Pattern matching is best effort: it catches common shapes, not every secret.
+Keep repetitions bounded, so that a huge log line cannot stall the agent.
 """
 
 import re
@@ -12,7 +13,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*KEY-----|\Z)", re.S),
         MASK,
     ),
-    (re.compile(r"(\w+://[^\s:/@]*):[^\s/@]+@"), rf"\1:{MASK}@"),
+    (re.compile(r"(://[^\s:/@]{0,200}):[^\s/@]{1,500}@"), rf"\1:{MASK}@"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{8,}"), rf"\1 {MASK}"),
     (re.compile(r"\beyJ[\w-]{5,}\.[\w-]+\.[\w-]*"), MASK),
     (re.compile(r"\b(?:sk|pk|rk)[-_][\w-]{16,}"), MASK),
@@ -20,12 +21,12 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+"), MASK),
     (
         re.compile(
-            r"(?i)([\w-]*(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie)"
-            r"[\w-]*[\"']?\s*[:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&]+)"
+            r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie)"
+            r"[\w-]{0,40}[\"']?\s{0,5}[:=]\s{0,5})(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&]+)"
         ),
         rf"\1{MASK}",
     ),
-    (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b"), "[EMAIL]"),
+    (re.compile(r"\b[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}\b"), "[EMAIL]"),
 ]
 
 
