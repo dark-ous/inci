@@ -15,6 +15,7 @@ from .agent import Ignored
 from .config import Settings
 from .containers import ContainerError
 from .detector import Detector
+from .feedback import FeedbackError, Reactions, stats
 from .llm import LLMError, start_session
 from .notify import Notifier, NotifyError, render_text
 from .redact import Redactor
@@ -121,9 +122,14 @@ def check(settings: Settings, live: bool) -> int:
             show("FAIL", str(error))
         if webhook:
             try:
-                Notifier(settings, Redactor(settings.secrets)).send_test()
+                sent = Notifier(settings, Redactor(settings.secrets)).send_test()
                 show("ok", "test message sent to Discord")
-            except NotifyError as error:
+                reactions = Reactions(settings, store)
+                if reactions.enabled and sent:
+                    if reactions.read(*sent) is None:
+                        raise FeedbackError("the bot cannot see the alert channel")
+                    show("ok", "the bot can read reactions")
+            except (NotifyError, FeedbackError) as error:
                 show("FAIL", str(error))
     return int(failed)
 
@@ -177,6 +183,16 @@ def show_incidents(settings: Settings, incident_id: int | None) -> int:
     return 0
 
 
+def give_feedback(settings: Settings, incident_id: int, verdict: str, note: str) -> int:
+    incident = Store(settings.db_path).get(incident_id) if settings.db_path.exists() else None
+    if not incident or not (incident.result or {}).get("report"):
+        print(f"Incident {incident_id} has no diagnosis to review.", file=sys.stderr)
+        return 1
+    Store(settings.db_path).set_feedback(incident_id, verdict, note[:1000])
+    print(f"Marked incident {incident_id} as {verdict}. Inci will use this if it happens again.")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="inci", description="A read-only on-call agent.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -189,6 +205,11 @@ def main() -> None:
     latest_parser.add_argument("log")
     incidents_parser = commands.add_parser("incidents", help="list incidents, or show one")
     incidents_parser.add_argument("id", type=int, nargs="?")
+    feedback_parser = commands.add_parser("feedback", help="say if a diagnosis was right")
+    feedback_parser.add_argument("id", type=int)
+    feedback_parser.add_argument("verdict", choices=["right", "wrong"])
+    feedback_parser.add_argument("note", nargs="?", default="", help="what the cause really was")
+    commands.add_parser("stats", help="show how often diagnoses were right")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -204,6 +225,12 @@ def main() -> None:
         raise SystemExit(investigate_latest(settings, args.log))
     if args.command == "incidents":
         raise SystemExit(show_incidents(settings, args.id))
+    if args.command == "feedback":
+        raise SystemExit(give_feedback(settings, args.id, args.verdict, args.note))
+    if args.command == "stats":
+        exists = settings.db_path.exists()
+        print(stats(Store(settings.db_path)) if exists else "No diagnoses yet.")
+        return
     if not (settings.log_patterns or settings.docker_patterns or settings.k8s_patterns):
         print(
             "Set INCI_LOG_FILES or a container setting first, then run: inci check", file=sys.stderr

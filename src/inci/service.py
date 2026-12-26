@@ -12,6 +12,7 @@ from .agent import SYSTEM, Diagnosis, Ignored, investigate, tool_specs
 from .config import Settings
 from .containers import container_watchers
 from .detector import ErrorEvent, LineReader
+from .feedback import Reactions
 from .llm import LLMError, Session, start_session
 from .notify import Notifier, NotifyError
 from .redact import Redactor
@@ -45,6 +46,7 @@ class Service:
         self.containers = container_watchers(settings, store, self._new_reader)
         self.toolbox = Toolbox(settings, self.watcher.paths, self.redact, self.containers)
         self.notifier = notifier or Notifier(settings, self.redact)
+        self.reactions = Reactions(settings, store)
         self._session_factory = session_factory
         self._stop = threading.Event()
         self._last_heartbeat = float("-inf")
@@ -74,12 +76,15 @@ class Service:
             self._investigate(incident)
         while incident := self.store.next_in_state("ready"):
             try:
-                self.notifier.send(incident)
+                sent = self.notifier.send(incident)
             except NotifyError as error:
                 log.warning("incident %d not sent: %s", incident.id, error)
                 self.store.retry_later(incident)
             else:
                 self.store.set_sent(incident.id)
+                if sent and (incident.result or {}).get("report"):
+                    self.store.save_alert(incident.id, *sent)
+        self.reactions.poll()
 
     def _new_reader(self, source: str, identity: str = "") -> LineReader:
         on_line = self._buffer.add if self._buffer else None

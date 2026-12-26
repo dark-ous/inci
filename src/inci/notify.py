@@ -29,7 +29,7 @@ def _code(text: str, limit: int) -> str:
     return "```\n" + _clip(text.replace("```", "'''"), limit - 8) + "\n```"
 
 
-def discord_payload(incident: Incident) -> dict:
+def discord_payload(incident: Incident, hint: str = "") -> dict:
     result = incident.result or {}
     report = result.get("report")
     fields = []
@@ -63,7 +63,7 @@ def discord_payload(incident: Incident) -> dict:
                 "description": _clip(_plain(description), 1500),
                 "color": color,
                 "fields": fields,
-                "footer": {"text": _clip(incident.source, 200)},
+                "footer": {"text": _clip(incident.source, 200) + (f"\n{hint}" if hint else "")},
                 "timestamp": datetime.fromtimestamp(incident.first_seen, UTC).isoformat(),
             }
         ],
@@ -76,16 +76,28 @@ def render_text(incident: Incident) -> str:
     for item in embed["fields"]:
         separator = " " if item["inline"] else "\n"
         lines += ["", f"{item['name']}:{separator}{item['value'].replace('```', '').strip()}"]
+    if incident.verdict:
+        note = f": {incident.note}" if incident.note else ""
+        lines += ["", f"Marked {incident.verdict} by a person{note}"]
     return "\n".join([*lines, "", embed["footer"]["text"]])
 
 
 class Notifier:
     def __init__(self, settings: Settings, redact: Redactor, client: httpx2.Client | None = None):
         self._url = settings.discord_webhook_url.get_secret_value()
+        self._reactions = bool(settings.discord_bot_token.get_secret_value())
         self._redact = redact
         self._client = client or httpx2.Client(timeout=15)
 
-    def send(self, incident: Incident) -> None:
+    def _hint(self, incident: Incident) -> str:
+        if not (incident.result or {}).get("report"):
+            return ""
+        if self._reactions:
+            return "Was this right? React with ✅ or ❌"
+        return f"Was this right? inci feedback {incident.id} right|wrong"
+
+    def send(self, incident: Incident) -> tuple[str, str] | None:
+        """Send one alert. Returns Discord's channel and message id, if there are any."""
         # The model's words get redacted too, in case it repeats a secret. This comes before
         # layout, because a mask can be longer than what it replaces.
         incident = replace(
@@ -95,12 +107,12 @@ class Notifier:
             result=self._clean(incident.result),
         )
         if self._url:
-            self._post(discord_payload(incident))
-        else:
-            print(render_text(incident), flush=True)
+            return self._post(discord_payload(incident, self._hint(incident)))
+        print(render_text(incident), flush=True)
+        return None
 
-    def send_test(self) -> None:
-        self._post({"username": "Inci", "content": "Inci is connected."})
+    def send_test(self) -> tuple[str, str] | None:
+        return self._post({"username": "Inci", "content": "Inci is connected."})
 
     def _clean(self, value):
         """The model's words get redacted too, in case it repeats a secret."""
@@ -112,11 +124,17 @@ class Notifier:
             return {key: self._clean(item) for key, item in value.items()}
         return value
 
-    def _post(self, payload: dict) -> None:
+    def _post(self, payload: dict) -> tuple[str, str] | None:
         # The URL is a credential, so errors must never include it.
         try:
-            response = self._client.post(self._url, json=payload)
+            url = httpx2.URL(self._url).copy_merge_params({"wait": "true"})
+            response = self._client.post(url, json=payload)
         except httpx2.HTTPError as error:
             raise NotifyError(f"Discord unreachable: {type(error).__name__}") from None
         if response.status_code >= 300:
             raise NotifyError(f"Discord returned HTTP {response.status_code}")
+        try:
+            message = response.json()
+            return str(message["channel_id"]), str(message["id"])
+        except (ValueError, KeyError, TypeError):
+            return None  # it was delivered, so do not send it again
