@@ -11,9 +11,11 @@ from pathlib import Path
 from .detector import ErrorEvent
 
 _SELECT = (
-    "SELECT incidents.*, feedback.verdict, feedback.note, pulls.url AS pull "
+    "SELECT incidents.*, feedback.verdict, feedback.note, "
+    "pulls.url AS pull, drafts.outcome AS draft "
     "FROM incidents LEFT JOIN feedback ON feedback.incident_id = incidents.id "
     "LEFT JOIN pulls ON pulls.incident_id = incidents.id "
+    "LEFT JOIN drafts ON drafts.incident_id = incidents.id "
 )
 MAX_UNREAD = 3000  # kinds of line kept while the AI reader is unavailable
 
@@ -23,6 +25,10 @@ CREATE TABLE IF NOT EXISTS alerts (
     channel TEXT NOT NULL,
     message TEXT NOT NULL,
     sent_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    incident_id INTEGER PRIMARY KEY,
+    outcome TEXT NOT NULL DEFAULT ''        -- empty while an automatic draft is waiting
 );
 CREATE TABLE IF NOT EXISTS pulls (incident_id INTEGER PRIMARY KEY, url TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback (
@@ -80,6 +86,7 @@ class Incident:
     verdict: str | None = None
     note: str | None = None
     pull: str | None = None  # URL of the drafted pull request
+    draft: str | None = None  # why an automatic draft was not opened
 
 
 @dataclass(frozen=True)
@@ -232,6 +239,25 @@ class Store:
             (incident_id, verdict),
         )
 
+    def queue_draft(self, incident_id: int) -> None:
+        self._db.execute("INSERT OR IGNORE INTO drafts (incident_id) VALUES (?)", (incident_id,))
+
+    def next_draft(self) -> Incident | None:
+        row = self._db.execute(_SELECT + "WHERE drafts.outcome='' ORDER BY id LIMIT 1").fetchone()
+        return self._incident(row) if row else None
+
+    def finish_draft(self, incident_id: int, outcome: str) -> None:
+        self._db.execute("UPDATE drafts SET outcome=? WHERE incident_id=?", (outcome, incident_id))
+
+    def has_pull(self, fingerprint: str) -> bool:
+        """Whether this error already has a pull request, from any of its incidents."""
+        return bool(
+            self._db.execute(
+                "SELECT 1 FROM pulls JOIN incidents ON id=incident_id WHERE fingerprint=? LIMIT 1",
+                (fingerprint,),
+            ).fetchone()
+        )
+
     def save_pull(self, incident_id: int, url: str) -> None:
         self._db.execute("INSERT OR REPLACE INTO pulls VALUES (?,?)", (incident_id, url))
 
@@ -270,6 +296,9 @@ class Store:
 
     def try_use_investigation(self, limit: int) -> bool:
         return self._try_use("", limit)
+
+    def try_use_pull(self, limit: int) -> bool:
+        return self._try_use("pr ", limit)
 
     def try_use_scan(self, limit: int) -> bool:
         return self._try_use("scan ", limit)

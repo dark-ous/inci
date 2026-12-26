@@ -190,15 +190,39 @@ def _safe(text: str) -> str:
     return re.sub(r"([@#])(?=\w)", "\\1\u200b", text)
 
 
-def pull_text(change: Change, incident: Incident, redact: Redactor) -> tuple[str, str, str]:
-    """Title, commit message and description. Log lines stay out: the repository may be public."""
+# Fixing these means acting on the server, not changing code.
+_NOT_CODE = {"resource_exhaustion", "permissions", "network_or_dependency", "unknown"}
+
+
+def worth_drafting(incident: Incident) -> bool:
+    """Whether to draft without being asked: a sure diagnosis that code can fix."""
+    report = (incident.result or {}).get("report")
+    return bool(
+        report
+        and report["confidence"] == "high"
+        and report["evidence"]
+        and report["category"] not in _NOT_CODE
+        and incident.verdict != "wrong"
+    )
+
+
+def pull_text(
+    change: Change, incident: Incident, redact: Redactor, unseen: bool = False, public: bool = True
+) -> tuple[str, str, str]:
+    """Title, commit message and description. Log lines stay out: the repository may be public.
+
+    `unseen` means that no person approved this. Then checks do not run on the code until someone
+    has looked at it, and a public repository is not told what happened on the server.
+    """
     report, fix = incident.result["report"], change.fix
     title = _safe(redact(" ".join(fix.title.split())))[:120]
-    body = f"""## What went wrong
-
-{report["root_cause"]}
-
-## The change
+    cause = f"## What went wrong\n\n{report['root_cause']}\n\n"
+    if unseen and public:
+        cause = ""
+    checks = ""
+    if unseen:
+        checks = " Automatic checks are skipped until you push a commit or merge."
+    body = f"""{cause}## The change
 
 {fix.explanation}
 
@@ -208,8 +232,11 @@ def pull_text(change: Change, incident: Incident, redact: Redactor) -> tuple[str
 
 ---
 Drafted by Inci from incident {incident.id} ({report["confidence"]} confidence).
-**This code has not been run.** Review it before merging."""
-    return title, f"{title}\n\nDrafted by Inci from incident {incident.id}.", _safe(redact(body))
+**This code has not been run.** Review it before merging.{checks}"""
+    message = f"{title}\n\nDrafted by Inci from incident {incident.id}."
+    if unseen:
+        message += "\n\n[skip ci]"
+    return title, message, _safe(redact(body))
 
 
 def printable(text: str) -> str:

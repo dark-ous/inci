@@ -10,6 +10,7 @@ from inci.fixer import Declined, Edit, Fix, check_fix, printable, propose, pull_
 from inci.github import GitHub, GitHubError
 from inci.llm import LLMError, ToolCall, Turn
 from inci.redact import Redactor
+from inci.service import Service
 from inci.store import Store
 from inci.tools import Toolbox
 
@@ -143,7 +144,7 @@ def world(tmp_path, make_settings, monkeypatch):
         def run(self, *answer, reply="n"):
             turns = [*self.turns, *([a] for a in answer)]
 
-            def session(settings, system, tools):
+            def session(settings, system, tools, model=""):
                 self.tools = [tool.name for tool in tools]
                 return self
 
@@ -225,6 +226,93 @@ def test_gives_up_and_hides_the_token(world, make_settings):
     with pytest.raises(GitHubError) as error:
         GitHub(make_settings(github_repo="me/shop", github_token="gh-token"), client)
     assert "gh-token" not in str(error.value)
+
+
+@pytest.fixture
+def auto(world, make_settings, monkeypatch, tmp_path):
+    """The running service, with a diagnosis that has just been made."""
+
+    class Inbox:
+        alerts, pulls = [], []
+
+        def send(self, incident):
+            self.alerts.append(incident.id)
+
+        def send_pull(self, incident_id, url):
+            self.pulls.append((incident_id, url))
+
+    def start(*answer, report=REPORT, **settings):
+        world.store.set_ready(world.id, {"report": report})
+        turns = [[a] for a in answer]
+
+        class Model:
+            def send(self, text="", results=None):
+                return Turn("", turns.pop(0) if turns else [])
+
+        values = {
+            "source_dir": tmp_path / "app",
+            "github_repo": "me/shop",
+            "github_folder": "app",
+            "github_token": "gh-token",
+        }
+        service = Service(
+            make_settings(**values | settings),
+            world.store,
+            Inbox(),
+            lambda *args: Model(),
+            lambda _: world.fake.connect(make_settings),
+        )
+        service.tick()
+        return service
+
+    Inbox.alerts, Inbox.pulls = [], []
+    start.inbox = Inbox
+    return start
+
+
+def test_drafts_by_itself_after_the_alert(auto, world):
+    auto(PROPOSAL)
+    assert auto.inbox.alerts == [world.id]
+    assert auto.inbox.pulls == [(world.id, "https://github/pull/1")]
+    (_, _), (_, commit), _, (_, pull) = world.fake.posted
+    assert pull["draft"] is True and "[skip ci]" in commit["message"]
+    # Nobody read this before it went out, and the repository is public.
+    assert "count is zero" not in pull["body"]
+    assert world.store.get(world.id).pull
+
+
+@pytest.mark.parametrize(
+    "report,settings",
+    [
+        ({}, {"auto_pr": False}),
+        ({}, {"github_token": ""}),
+        ({}, {"max_prs_per_day": 0}),
+        ({"confidence": "medium"}, {}),
+        ({"evidence": []}, {}),
+        ({"category": "resource_exhaustion"}, {}),
+    ],
+)
+def test_does_not_draft_by_itself(auto, world, report, settings):
+    auto(PROPOSAL, report=REPORT | report, **settings)
+    assert auto.inbox.alerts == [world.id] and world.fake.posted == []
+
+
+def test_one_pull_request_per_error(auto, world):
+    auto(PROPOSAL)
+    world.store._clock = lambda: 9e9
+    event = make_event("app.log", ["ERROR ZeroDivisionError password=hunter22"])
+    world.id, is_new = world.store.record(event, 60)
+    assert is_new
+    auto(PROPOSAL)
+    assert len(auto.inbox.alerts) == 2 and len(auto.inbox.pulls) == 1
+    assert "already has a pull request" in world.store.get(world.id).draft
+
+
+def test_declined_or_failed_drafts_are_tried_once(auto, world):
+    service = auto(ToolCall("2", "cannot_fix", {"reason": "Run the migration."}))
+    assert "Run the migration." in world.store.get(world.id).draft
+    service.tick()
+    assert world.store.next_draft() is None and world.fake.posted == []
 
 
 def test_text_is_made_safe(github, world):

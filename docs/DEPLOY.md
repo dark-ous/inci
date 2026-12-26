@@ -149,23 +149,29 @@ channel can vote.
 
 ## Draft pull requests
 
-`sudo inci pr 12` asks the model for a small fix, shows you the diff, and opens a draft pull
-request after you say yes. It works through GitHub, so the code on the server does not change.
+Once a repository is connected, Inci opens a draft pull request after an alert, if it is highly
+confident and code can fix the problem. It works through GitHub, so the code on the server does
+not change. Each error gets one pull request, and at most 5 are opened a day.
 
-1. In `/etc/inci/inci.env`, set `INCI_SOURCE_DIR` and `INCI_GITHUB_REPO=owner/name`. If your
-   source folder is not the top of the repository, set `INCI_GITHUB_FOLDER` too.
-2. On GitHub, create a [fine-grained token](https://github.com/settings/personal-access-tokens)
+1. On GitHub, create a [fine-grained token](https://github.com/settings/personal-access-tokens)
    for **only this repository**, with **Contents** and **Pull requests** set to read and write.
-3. Keep the token in its own file. Only `inci pr` reads it, so the agent that runs all day never
-   has it:
+2. In `/etc/inci/inci.env`, set `INCI_SOURCE_DIR`, `INCI_GITHUB_REPO=owner/name` and
+   `INCI_GITHUB_TOKEN`. If your source folder is not the top of the repository, set
+   `INCI_GITHUB_FOLDER` too.
+3. Protect your main branch on GitHub, because a token that can create branches could also push
+   to it.
+4. Run `sudo inci check --live`, then `sudo systemctl restart inci`.
 
-```bash
-sudo sh -c 'umask 077; touch /etc/inci/github.env'
-sudo nano /etc/inci/github.env          # INCI_GITHUB_TOKEN=github_pat_...
-```
+Nobody has read an automatic draft before it is opened. So its commit says `[skip ci]`, and your
+checks do not run on it until you push a commit to the branch. Text in a public repository does
+not mention what happened on the server, but still look at what gets posted at first.
 
-Protect your main branch on GitHub, because a token that can create branches could also push to
-it. Your normal checks run on the draft, so read the diff before you say yes.
+### Approve each one first
+
+Set `INCI_AUTO_PR=off`. Then `sudo inci pr 12` shows you the diff and asks before it sends
+anything. You can also keep the token away from the service that runs all day: put
+`INCI_GITHUB_TOKEN` in `/etc/inci/github.env` (owned by root, mode 600) instead. Only `inci pr`
+reads that file.
 
 ## Know when the server itself is down
 
