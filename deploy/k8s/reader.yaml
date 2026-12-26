@@ -1,6 +1,5 @@
 # Read-only access for Inci in one namespace: pods, their logs and events.
-# No secrets, no exec, no changes. Apply it once for each namespace:
-#   kubectl apply -n shop -f deploy/k8s/reader.yaml
+# No secrets, no exec, no changes. Setup, and how to add namespaces: docs/DEPLOY.md
 apiVersion: v1
 kind: ServiceAccount
 metadata:
