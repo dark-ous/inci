@@ -27,7 +27,7 @@ sudo nano /etc/inci/inci.env
 | `ANTHROPIC_API_KEY` | [platform.claude.com](https://platform.claude.com), if you chose Claude |
 | `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com), if you chose Gemini |
 | `DISCORD_WEBHOOK_URL` | Discord: Server Settings > Integrations > Webhooks |
-| `INCI_LOG_FILES` | For example `/var/log/myapp/*.log,/var/log/nginx/error.log` |
+| `INCI_LOG_FILES` | For example `/var/log/myapp/*.log,/var/log/nginx/error.log`. Can stay empty if you only use containers |
 | `INCI_SOURCE_DIR` | Optional but recommended: your app's folder |
 | `INCI_SERVICES` | Optional: for example `myapp.service` |
 
@@ -64,10 +64,66 @@ sudo inci investigate /var/log/myapp/app.log     # diagnose the newest error now
 git pull && sudo deploy/install.sh               # update
 ```
 
-## Apps in Docker
+## Docker logs
 
-Inci reads files, and it should not have the Docker socket. Have the app write its log to a
-mounted folder, for example `-v /var/log/myapp:/app/logs`, then use that path.
+Never give Inci the Docker socket: that is the same as giving it root. Start the small filter
+instead. It allows two things, listing containers and reading their logs, and only this server
+can reach it.
+
+```bash
+sudo docker compose -f deploy/docker/compose.yml up -d
+```
+
+Then choose containers by name in `/etc/inci/inci.env`:
+
+```
+INCI_DOCKER_CONTAINERS=shop-*,worker
+```
+
+Inci also reports a container that crashes or keeps restarting. Every program on the server can
+reach the filter, so on a shared server other users could read container logs through it.
+
+## Kubernetes logs
+
+Create an account that can read pods, their logs and events in one namespace, here `shop`:
+
+```bash
+kubectl apply -n shop -f deploy/k8s/reader.yaml
+kubectl get secret -n shop inci-reader-token -o jsonpath='{.data.token}' | base64 -d \
+    | sudo sh -c 'umask 027; cat > /etc/inci/k8s-token; chgrp inci /etc/inci/k8s-token'
+kubectl get secret -n shop inci-reader-token -o jsonpath='{.data.ca\.crt}' | base64 -d \
+    | sudo tee /etc/inci/k8s-ca.crt > /dev/null
+kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'   # the API address
+```
+
+Then in `/etc/inci/inci.env`:
+
+```
+INCI_K8S_PODS=shop/*
+INCI_K8S_API_URL=https://the-address-from-above:6443
+INCI_K8S_TOKEN_FILE=/etc/inci/k8s-token
+INCI_K8S_CA_FILE=/etc/inci/k8s-ca.crt
+```
+
+To add a second namespace, here `billing`, let the same account read it, then set
+`INCI_K8S_PODS=shop/*,billing/*`:
+
+```bash
+kubectl create role inci-reader -n billing --verb=get,list --resource=pods,pods/log,events
+kubectl create rolebinding inci-reader -n billing --role=inci-reader \
+    --serviceaccount=shop:inci-reader
+```
+
+`sudo inci check` shows the containers Inci can see, and warns if its access allows more than
+reading.
+
+## AI reading
+
+By default, rules find the errors. Set `INCI_READING=both` to have the model also read new log
+lines every 15 minutes and report trouble that never says ERROR, or `agent` to skip the rules.
+Each reading sends at most about 60,000 characters. `INCI_SCAN_MINUTES`,
+`INCI_MAX_SCANS_PER_DAY` and `INCI_SCAN_MODEL` (a cheaper model just for reading) control the
+cost.
 
 ## Know when the server itself is down
 
@@ -79,6 +135,7 @@ minutes of grace, because the ping waits while an investigation is running.
 
 ```bash
 sudo systemctl disable --now inci
+sudo docker compose -f deploy/docker/compose.yml down     # if you started the filter
 sudo rm -r /opt/inci /etc/inci /var/lib/inci /etc/systemd/system/inci.service /usr/local/bin/inci
 sudo setfacl -R -x u:inci -x d:u:inci /var/log/myapp /srv/myapp
 sudo userdel inci

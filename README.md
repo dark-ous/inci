@@ -34,7 +34,7 @@
 
 ## What it is
 
-Inci lives on your server and watches your app's log files. When something breaks, it
+Inci lives on your server and watches your app's logs: files, Docker or Kubernetes. When something breaks, it
 investigates the way an engineer would: it reads the logs, the code, recent commits and the
 state of the server. Then it posts the **root cause, the evidence and a suggested fix** to
 Discord. It cannot change anything, so the fix is always yours to apply.
@@ -49,6 +49,18 @@ Discord. It cannot change anything, so the fix is always yours to apply.
 - **One incident, one investigation.** Plain code joins stack traces and groups repeats, so a
   crash loop does not become a hundred model calls.
 - **Memory.** When an error returns, the earlier diagnosis is there as a starting point.
+
+### It reads logs the way you choose
+
+Set `INCI_READING` in `.env`:
+
+| Mode | How problems are noticed | Good for |
+|---|---|---|
+| `rules` (default) | Plain code finds errors and stack traces | Instant alerts, with no model calls until something breaks |
+| `agent` | Skips the rules: the model reads new lines every 15 minutes | Logs the rules do not understand |
+| `both` | Rules at once, plus the model on a schedule | Also catching trouble that never says ERROR |
+
+Similar lines are grouped before the model reads them, and readings have their own daily limit.
 
 ### It has to prove what it says
 
@@ -108,15 +120,9 @@ sets up a locked-down systemd service.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A[Log files] --> B[Detector<br/>no LLM]
-    B --> C[(Incidents<br/>SQLite)]
-    C --> D[Agent<br/>Claude or Gemini]
-    D <--> E[Read-only tools]
-    D --> F[Quote check]
-    F --> G[Discord]
-```
+<p align="center"><img src="docs/media/how-it-works.png" alt="Logs from files, Docker and Kubernetes go to the rules or the optional AI reader. Repeats become one incident, the agent investigates with read-only tools, its quotes are checked, and the report goes to Discord" width="1000" /></p>
+
+<sub>To edit the diagram, open [how-it-works.excalidraw](docs/media/how-it-works.excalidraw) at [excalidraw.com](https://excalidraw.com).</sub>
 
 ## Safety and your data
 
@@ -125,10 +131,12 @@ flowchart LR
 | The agent changes something | No shell and no write tools, plus its own Linux user and a read-only filesystem set by systemd |
 | Secrets reach the model or Discord | Common credentials and emails are masked, and secret-looking files are refused |
 | Instructions planted in logs | Log text is marked as untrusted, tools are allowlisted, and a person applies every fix |
-| Runaway cost | Daily investigation limit, step limit and grouping |
+| Container access is too powerful | No Docker socket and no `kubectl`. Docker goes through a filter that allows only listing containers and reading logs; Kubernetes uses an account that cannot see secrets or change anything |
+| Runaway cost | Daily limits for investigations and AI readings, a step limit and grouping |
 
 Masking works by pattern, so it cannot catch every secret. Log excerpts and source code are
-sent to the provider you choose, so check that your data allows that.
+sent to the provider you choose, so check that your data allows that. The `agent` and `both`
+modes send samples of ordinary log lines too, not only errors.
 
 ## Benchmark
 
@@ -144,7 +152,10 @@ Results are not published yet.
 
 ## Limits
 
-- It reads log files only, not journald or `docker logs`.
+- It does not read journald.
+- In `agent` mode, an error waits for the next reading. Use `both` for instant alerts.
+- Container logs are checked every 5 seconds. A pod that is deleted between two checks can take
+  its last lines with it.
 - One investigation runs at a time.
 - An error that keeps repeating stays one incident until it has been quiet for an hour
   (`INCI_QUIET_MINUTES`), so you are not reminded about it.
