@@ -6,12 +6,15 @@ from .base import LLMError, Session, ToolCall, ToolResult, ToolSpec, Turn
 __all__ = ["LLMError", "Session", "ToolCall", "ToolResult", "ToolSpec", "Turn", "start_session"]
 
 
-def start_session(settings: Settings, system: str, tools: list[ToolSpec]) -> Session:
+def start_session(
+    settings: Settings, system: str, tools: list[ToolSpec], model: str = ""
+) -> Session:
+    model = model or settings.model
     # Imported here so that only the chosen provider's SDK is loaded.
     if settings.provider == "gemini":
         from .gemini import GeminiSession
 
-        return GeminiSession(settings.api_key, settings.model, system, tools)
+        return GeminiSession(settings.api_key, model, system, tools)
     from .claude import ClaudeSession
 
-    return ClaudeSession(settings.api_key, settings.model, system, tools)
+    return ClaudeSession(settings.api_key, model, system, tools)

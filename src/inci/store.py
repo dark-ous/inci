@@ -9,6 +9,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .detector import ErrorEvent
+from .scan import SeenLine
+
+MAX_UNREAD = 3000  # kinds of line kept while the AI reader is unavailable
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS positions (
@@ -29,6 +32,16 @@ CREATE TABLE IF NOT EXISTS incidents (
     result TEXT                             -- JSON: report, or the reason there is none
 );
 CREATE INDEX IF NOT EXISTS incidents_fingerprint ON incidents (fingerprint, last_seen);
+CREATE TABLE IF NOT EXISTS unread (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    shape TEXT NOT NULL,
+    first TEXT NOT NULL,
+    last TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    UNIQUE (source, shape)
+);
 CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, investigations INTEGER NOT NULL);
 """
 
@@ -137,10 +150,49 @@ class Store:
         )
         return attempts
 
-    # Daily limit
+    def active_signatures(self, quiet_seconds: float) -> list[str]:
+        rows = self._db.execute(
+            "SELECT signature FROM incidents WHERE last_seen>=? ORDER BY id DESC LIMIT 30",
+            (self._clock() - quiet_seconds,),
+        )
+        return [row["signature"] for row in rows]
+
+    # Lines waiting for the AI reader
+
+    def add_unread(self, rows: list[tuple]) -> None:
+        if not rows:
+            return
+        self._db.execute("BEGIN")
+        self._db.executemany(
+            "INSERT INTO unread (source, identity, shape, first, last, count) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(source, shape) "
+            "DO UPDATE SET last=excluded.last, count=count+excluded.count",
+            rows,
+        )
+        self._db.execute(
+            "DELETE FROM unread WHERE id <= (SELECT MAX(id) FROM unread) - ?", (MAX_UNREAD,)
+        )
+        self._db.execute("COMMIT")
+
+    def unread(self) -> list[SeenLine]:
+        rows = self._db.execute(
+            "SELECT id, source, identity, first, last, count FROM unread ORDER BY source, id"
+        )
+        return [SeenLine(**dict(row)) for row in rows]
+
+    def clear_unread(self) -> None:
+        self._db.execute("DELETE FROM unread")
+
+    # Daily limits
 
     def try_use_investigation(self, limit: int) -> bool:
-        day = datetime.fromtimestamp(self._clock(), UTC).date().isoformat()
+        return self._try_use("", limit)
+
+    def try_use_scan(self, limit: int) -> bool:
+        return self._try_use("scan ", limit)
+
+    def _try_use(self, kind: str, limit: int) -> bool:
+        day = kind + datetime.fromtimestamp(self._clock(), UTC).date().isoformat()
         self._db.execute("INSERT OR IGNORE INTO usage VALUES (?, 0)", (day,))
         cursor = self._db.execute(
             "UPDATE usage SET investigations=investigations+1 WHERE day=? AND investigations<?",

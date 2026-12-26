@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 MAX_LINES = 200
@@ -41,23 +42,30 @@ def _signature(lines: list[str]) -> str:
     return _TIMESTAMP.sub("", lines[0]).strip(" -[]") or lines[0].strip()
 
 
-def make_event(source: str, lines: list[str]) -> ErrorEvent:
+def shape_of(line: str) -> str:
+    """The line without its numbers, ids and times, so that similar lines compare equal."""
+    return _VARIABLE.sub("#", _TIMESTAMP.sub("", line[:500])).strip()
+
+
+def make_event(source: str, lines: list[str], identity: str = "") -> ErrorEvent:
+    """`identity` replaces the source in the fingerprint, e.g. one name for all replicas."""
     signature = _signature(lines)
     frames = [m.groups() for line in lines if (m := _FRAME.match(line))]
-    identity = "|".join([source, _VARIABLE.sub("#", signature), *(frames[-1] if frames else ())])
+    parts = [identity or source, _VARIABLE.sub("#", signature), *(frames[-1] if frames else ())]
     return ErrorEvent(
         source=source,
         text="\n".join(lines),
         signature=signature[:300],
-        fingerprint=hashlib.sha256(identity.encode()).hexdigest()[:16],
+        fingerprint=hashlib.sha256("|".join(parts).encode()).hexdigest()[:16],
     )
 
 
 class Detector:
     """Groups an error line with the stack trace that follows it."""
 
-    def __init__(self, source: str):
+    def __init__(self, source: str, identity: str = ""):
         self.source = source
+        self.identity = identity
         self._lines: list[str] = []
         self._in_traceback = False
 
@@ -79,7 +87,8 @@ class Detector:
     def flush(self) -> ErrorEvent | None:
         if not self._lines:
             return None
-        event = make_event(self.source, [line for line in self._lines if line.strip()])
+        lines = [line for line in self._lines if line.strip()]
+        event = make_event(self.source, lines, self.identity)
         self._lines, self._in_traceback = [], False
         return event
 
@@ -99,3 +108,31 @@ class Detector:
             previous = self._lines[-1]
             return previous[:1] in (" ", "\t") and bool(_EXCEPTION.match(line))
         return False
+
+
+class LineReader:
+    """Passes each line to the rules, to the AI reader's buffer, or to both."""
+
+    def __init__(
+        self,
+        source: str,
+        identity: str = "",
+        rules: bool = True,
+        on_line: Callable[[str, str, str], None] | None = None,
+    ):
+        self._source = source
+        self._identity = identity or source
+        self._detector = Detector(source, identity) if rules else None
+        self._on_line = on_line
+
+    @property
+    def pending(self) -> bool:
+        return bool(self._detector and self._detector.pending)
+
+    def feed(self, line: str) -> ErrorEvent | None:
+        if self._on_line:
+            self._on_line(self._source, self._identity, line)
+        return self._detector.feed(line) if self._detector else None
+
+    def flush(self) -> ErrorEvent | None:
+        return self._detector.flush() if self._detector else None
