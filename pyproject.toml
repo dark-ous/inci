@@ -38,3 +38,5 @@ select = ["E", "F", "I", "B", "UP", "S"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
+# Fixed argument lists, no shell, validated inputs.
+"src/inci/tools.py" = ["S603", "S607"]
