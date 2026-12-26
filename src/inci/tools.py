@@ -22,7 +22,7 @@ from .redact import Redactor
 MAX_OUTPUT = 12_000
 MAX_SCAN = 5_000_000
 MAX_SOURCE_FILE = 1_000_000
-_SENSITIVE = re.compile(
+SENSITIVE = re.compile(
     r"^\.|secret|credential|password|\.(pem|key|p12|pfx|jks|db|sqlite3?|env)$|^id_(rsa|ed25519|ecdsa)",
     re.I,
 )
@@ -247,7 +247,7 @@ class Toolbox:
         path = (self._source / relative).resolve()
         if not path.is_relative_to(self._source):
             raise ToolError("path is outside the source directory")
-        if any(_SENSITIVE.search(part) for part in path.relative_to(self._source).parts):
+        if any(SENSITIVE.search(part) for part in path.relative_to(self._source).parts):
             raise ToolError("this file may hold secrets and is not readable")
         if not path.is_file():
             raise ToolError("no such file; use list_source")
@@ -258,9 +258,9 @@ class Toolbox:
     def _source_files(self) -> list[str]:
         files = []
         for folder, dirs, names in os.walk(self._source):
-            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not _SENSITIVE.search(d))
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not SENSITIVE.search(d))
             relative = Path(folder).relative_to(self._source)
-            files += [str(relative / n) for n in sorted(names) if not _SENSITIVE.search(n)]
+            files += [str(relative / n) for n in sorted(names) if not SENSITIVE.search(n)]
             if len(files) > 2000:
                 break
         return files

@@ -11,8 +11,9 @@ from pathlib import Path
 from .detector import ErrorEvent
 
 _SELECT = (
-    "SELECT incidents.*, feedback.verdict, feedback.note "
+    "SELECT incidents.*, feedback.verdict, feedback.note, pulls.url AS pull "
     "FROM incidents LEFT JOIN feedback ON feedback.incident_id = incidents.id "
+    "LEFT JOIN pulls ON pulls.incident_id = incidents.id "
 )
 MAX_UNREAD = 3000  # kinds of line kept while the AI reader is unavailable
 
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     message TEXT NOT NULL,
     sent_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pulls (incident_id INTEGER PRIMARY KEY, url TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback (
     incident_id INTEGER PRIMARY KEY,
     verdict TEXT NOT NULL,                  -- right or wrong
@@ -77,6 +79,7 @@ class Incident:
     result: dict | None
     verdict: str | None = None
     note: str | None = None
+    pull: str | None = None  # URL of the drafted pull request
 
 
 @dataclass(frozen=True)
@@ -228,6 +231,9 @@ class Store:
             "DO UPDATE SET verdict=excluded.verdict WHERE origin='discord'",
             (incident_id, verdict),
         )
+
+    def save_pull(self, incident_id: int, url: str) -> None:
+        self._db.execute("INSERT OR REPLACE INTO pulls VALUES (?,?)", (incident_id, url))
 
     def diagnoses(self) -> list[Incident]:
         rows = self._db.execute(_SELECT + "WHERE result IS NOT NULL ORDER BY id")

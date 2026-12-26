@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     rules_dir: Path | None = Field(None, validation_alias="INCI_RULES_DIR")
     services: str = Field("", validation_alias="INCI_SERVICES")
 
+    github_repo: str = Field(
+        "", pattern=r"^([\w.-]+/[\w.-]+)?$", validation_alias="INCI_GITHUB_REPO"
+    )
+    github_folder: str = Field("", validation_alias="INCI_GITHUB_FOLDER")
+    github_token: SecretStr = Field(SecretStr(""), validation_alias="INCI_GITHUB_TOKEN")
+
     docker_url: str = Field("http://127.0.0.1:9375", validation_alias="INCI_DOCKER_URL")
     docker_containers: str = Field("", validation_alias="INCI_DOCKER_CONTAINERS")
     k8s_pods: str = Field("", validation_alias="INCI_K8S_PODS")
@@ -134,6 +140,7 @@ class Settings(BaseSettings):
             self.gemini_api_key,
             self.discord_webhook_url,
             self.discord_bot_token,
+            self.github_token,
             self.heartbeat_url,
         )
         return [s.get_secret_value() for s in fields if s.get_secret_value()]

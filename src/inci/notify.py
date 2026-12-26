@@ -79,6 +79,8 @@ def render_text(incident: Incident) -> str:
     if incident.verdict:
         note = f": {incident.note}" if incident.note else ""
         lines += ["", f"Marked {incident.verdict} by a person{note}"]
+    if incident.pull:
+        lines += ["", f"Draft pull request: {incident.pull}"]
     return "\n".join([*lines, "", embed["footer"]["text"]])
 
 
@@ -86,6 +88,7 @@ class Notifier:
     def __init__(self, settings: Settings, redact: Redactor, client: httpx2.Client | None = None):
         self._url = settings.discord_webhook_url.get_secret_value()
         self._reactions = bool(settings.discord_bot_token.get_secret_value())
+        self._can_draft = bool(settings.github_repo and settings.source_dir)
         self._redact = redact
         self._client = client or httpx2.Client(timeout=15)
 
@@ -93,8 +96,10 @@ class Notifier:
         if not (incident.result or {}).get("report"):
             return ""
         if self._reactions:
-            return "Was this right? React with ✅ or ❌"
-        return f"Was this right? inci feedback {incident.id} right|wrong"
+            hint = "Was this right? React with ✅ or ❌"
+        else:
+            hint = f"Was this right? inci feedback {incident.id} right|wrong"
+        return f"{hint}\nDraft a fix: inci pr {incident.id}" if self._can_draft else hint
 
     def send(self, incident: Incident) -> tuple[str, str] | None:
         """Send one alert. Returns Discord's channel and message id, if there are any."""

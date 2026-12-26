@@ -61,6 +61,7 @@ sudo journalctl -u inci -f                       # what Inci is doing
 sudo inci incidents                              # recent incidents
 sudo inci incidents 12                           # one report
 sudo inci investigate /var/log/myapp/app.log     # diagnose the newest error now
+sudo inci stats                                  # how often diagnoses were right
 git pull && sudo deploy/install.sh               # update
 ```
 
@@ -132,6 +133,39 @@ The installer creates `/etc/inci/rules/example.md`. Edit it, or add more `.md` f
 the files apply on their own. Do not put passwords in them, because they are sent to the model.
 
 Keep the folder writable by root only: whoever can edit it can silence alerts.
+
+## Feedback from Discord
+
+`sudo inci feedback 12 right` always works. To use ✅ and ❌ reactions as well:
+
+1. Create an application at [discord.com/developers](https://discord.com/developers), open
+   **Bot**, and copy its token into `DISCORD_BOT_TOKEN` in `/etc/inci/inci.env`.
+2. Under **OAuth2 > URL Generator**, choose `bot`, tick only **View Channels** and **Read Message
+   History**, and open the link to invite it. If the alert channel is private, add the bot to it.
+3. Run `sudo inci check --live`, then restart Inci.
+
+Reactions are read every 5 minutes, for a week after each alert. Anyone who can react in the
+channel can vote.
+
+## Draft pull requests
+
+`sudo inci pr 12` asks the model for a small fix, shows you the diff, and opens a draft pull
+request after you say yes. It works through GitHub, so the code on the server does not change.
+
+1. In `/etc/inci/inci.env`, set `INCI_SOURCE_DIR` and `INCI_GITHUB_REPO=owner/name`. If your
+   source folder is not the top of the repository, set `INCI_GITHUB_FOLDER` too.
+2. On GitHub, create a [fine-grained token](https://github.com/settings/personal-access-tokens)
+   for **only this repository**, with **Contents** and **Pull requests** set to read and write.
+3. Keep the token in its own file. Only `inci pr` reads it, so the agent that runs all day never
+   has it:
+
+```bash
+sudo sh -c 'umask 077; touch /etc/inci/github.env'
+sudo nano /etc/inci/github.env          # INCI_GITHUB_TOKEN=github_pat_...
+```
+
+Protect your main branch on GitHub, because a token that can create branches could also push to
+it. Your normal checks run on the draft, so read the diff before you say yes.
 
 ## Know when the server itself is down
 

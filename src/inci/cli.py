@@ -11,15 +11,17 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from .agent import Ignored
+from .agent import Ignored, tool_specs
 from .config import Settings
 from .containers import ContainerError
 from .detector import Detector
 from .feedback import FeedbackError, Reactions, stats
+from .fixer import DECLINE, FIX_SYSTEM, PROPOSE, Declined, printable, propose, pull_text
+from .github import GitHub, GitHubError
 from .llm import LLMError, start_session
 from .notify import Notifier, NotifyError, render_text
 from .redact import Redactor
-from .rules import RulesError, read_rules
+from .rules import RulesError, read_rules, with_rules
 from .service import Service, result_of
 from .store import Store
 
@@ -193,6 +195,67 @@ def give_feedback(settings: Settings, incident_id: int, verdict: str, note: str)
     return 0
 
 
+def draft_pull(settings: Settings, incident_id: int) -> int:
+    """Propose a fix, show it, and open a draft pull request only after a yes."""
+
+    def stop(message: str) -> int:
+        print(printable(message), file=sys.stderr)
+        return 1
+
+    if not (settings.github_repo and settings.source_dir):
+        return stop("Set INCI_GITHUB_REPO and INCI_SOURCE_DIR first.")
+    if not settings.github_token.get_secret_value():
+        return stop("INCI_GITHUB_TOKEN is not set. See docs/DEPLOY.md.")
+    store = Store(settings.db_path) if settings.db_path.exists() else None
+    incident = store.get(incident_id) if store else None
+    if not incident or not (incident.result or {}).get("report"):
+        return stop(f"Incident {incident_id} has no diagnosis to work from.")
+    if incident.pull:
+        return stop(f"Already drafted: {incident.pull}")
+    if incident.verdict == "wrong":
+        return stop("This diagnosis is marked wrong, so a fix based on it would be too.")
+
+    service = Service(settings, store)
+    tools = [t for t in tool_specs(service.toolbox) if t.name != "submit_report"]
+    system = with_rules(FIX_SYSTEM, service.rules.text())
+    try:
+        github = GitHub(settings)
+        print(f"Working on a fix for incident {incident_id}...", flush=True)
+        change = propose(
+            start_session(settings, system, [*tools, PROPOSE, DECLINE]),
+            service.toolbox,
+            service.redact,
+            incident,
+            github,
+            settings.github_folder,
+            settings.max_steps,
+        )
+    except Declined as reason:
+        print(printable(f"No code change proposed: {reason}"))
+        return 0
+    except (GitHubError, LLMError) as error:
+        return stop(service.redact(str(error)))
+
+    title, message, body = pull_text(change, incident, service.redact)
+    print(printable(f"\n{title}\n\n{body}\n\n{change.diff()}\n"))
+    if not github.private:
+        print("This repository is public: everyone will be able to read all of the above.")
+    try:
+        answer = input(f"Open this as a draft pull request on {github.repo}? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Nothing was sent.")
+        return 0
+    try:
+        url = github.open_draft(incident_id, change.after, title, message, body)
+    except GitHubError as error:
+        return stop(str(error))
+    store.save_pull(incident_id, url)
+    print(url)
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="inci", description="A read-only on-call agent.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -209,6 +272,8 @@ def main() -> None:
     feedback_parser.add_argument("id", type=int)
     feedback_parser.add_argument("verdict", choices=["right", "wrong"])
     feedback_parser.add_argument("note", nargs="?", default="", help="what the cause really was")
+    pull_parser = commands.add_parser("pr", help="draft a pull request with a fix")
+    pull_parser.add_argument("id", type=int)
     commands.add_parser("stats", help="show how often diagnoses were right")
     args = parser.parse_args()
 
@@ -227,6 +292,8 @@ def main() -> None:
         raise SystemExit(show_incidents(settings, args.id))
     if args.command == "feedback":
         raise SystemExit(give_feedback(settings, args.id, args.verdict, args.note))
+    if args.command == "pr":
+        raise SystemExit(draft_pull(settings, args.id))
     if args.command == "stats":
         exists = settings.db_path.exists()
         print(stats(Store(settings.db_path)) if exists else "No diagnoses yet.")
