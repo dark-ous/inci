@@ -1,0 +1,5 @@
+{
+  "payment_url": "http://127.0.0.1:9/charge",
+  "payment_timeout": 2,
+  "invoice_dir": "invoices"
+}
