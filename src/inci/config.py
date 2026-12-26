@@ -26,6 +26,7 @@ class Settings(BaseSettings):
 
     log_files: str = Field("", validation_alias="INCI_LOG_FILES")
     source_dir: Path | None = Field(None, validation_alias="INCI_SOURCE_DIR")
+    rules_dir: Path | None = Field(None, validation_alias="INCI_RULES_DIR")
     services: str = Field("", validation_alias="INCI_SERVICES")
 
     docker_url: str = Field("http://127.0.0.1:9375", validation_alias="INCI_DOCKER_URL")

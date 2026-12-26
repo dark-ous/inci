@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     count INTEGER NOT NULL DEFAULT 1,
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL,
-    state TEXT NOT NULL DEFAULT 'new',      -- new -> ready -> sent
+    state TEXT NOT NULL DEFAULT 'new',      -- new -> ready -> sent, or new -> ignored
     attempts INTEGER NOT NULL DEFAULT 0,    -- failures in the current state
     retry_at REAL NOT NULL DEFAULT 0,
     result TEXT                             -- JSON: report, or the reason there is none
@@ -149,6 +149,12 @@ class Store:
         self._db.execute(
             "UPDATE incidents SET state='ready', result=?, attempts=0, retry_at=0 WHERE id=?",
             (json.dumps(result), incident_id),
+        )
+
+    def set_ignored(self, incident_id: int, rule: str) -> None:
+        self._db.execute(
+            "UPDATE incidents SET state='ignored', result=? WHERE id=?",
+            (json.dumps({"reason": f"ignored because of your rule: {rule}"}), incident_id),
         )
 
     def set_sent(self, incident_id: int) -> None:

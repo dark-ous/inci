@@ -8,13 +8,14 @@ from collections.abc import Callable
 
 import httpx2
 
-from .agent import SYSTEM, Diagnosis, investigate, tool_specs
+from .agent import SYSTEM, Diagnosis, Ignored, investigate, tool_specs
 from .config import Settings
 from .containers import container_watchers
 from .detector import ErrorEvent, LineReader
 from .llm import LLMError, Session, start_session
 from .notify import Notifier, NotifyError
 from .redact import Redactor
+from .rules import Rules, with_rules
 from .scan import REPORT, SCAN_SYSTEM, LineBuffer, scan
 from .store import Incident, Store
 from .tools import Toolbox
@@ -37,6 +38,7 @@ class Service:
         self.settings = settings
         self.store = store
         self.redact = Redactor(settings.secrets)
+        self.rules = Rules(settings.rules_dir, self.redact)
         self._buffer = LineBuffer() if settings.reading != "rules" else None
         self._next_scan = time.monotonic() + settings.scan_minutes * 60
         self.watcher = Watcher(settings.log_patterns, store, self._new_reader)
@@ -98,8 +100,9 @@ class Service:
             log.warning("daily scan limit reached; %d kinds of line are waiting", len(lines))
             return
         try:
+            system = with_rules(SCAN_SYSTEM, self.rules.text())
             session = self._session_factory(
-                self.settings, SCAN_SYSTEM, [REPORT], self.settings.scan_model
+                self.settings, system, [REPORT], self.settings.scan_model
             )
             reported = self.store.active_signatures(self.settings.quiet_minutes * 60)
             events = scan(session, self.redact, lines, reported)
@@ -110,11 +113,13 @@ class Service:
         self._record(events)
         self.store.clear_unread()
 
-    def diagnose(self, incident: Incident) -> Diagnosis:
-        session = self._session_factory(self.settings, SYSTEM, tool_specs(self.toolbox))
+    def diagnose(self, incident: Incident) -> Diagnosis | Ignored:
+        rules = self.rules.text()
+        system, tools = with_rules(SYSTEM, rules), tool_specs(self.toolbox, rules)
+        session = self._session_factory(self.settings, system, tools)
         previous = self.store.previous(incident)
         return investigate(
-            session, self.toolbox, self.redact, incident, previous, self.settings.max_steps
+            session, self.toolbox, self.redact, incident, previous, self.settings.max_steps, rules
         )
 
     def _investigate(self, incident: Incident) -> None:
@@ -129,6 +134,10 @@ class Service:
             log.exception("incident %d failed", incident.id)
             reason = f"internal error: {type(error).__name__}"
         else:
+            if isinstance(diagnosis, Ignored):
+                log.info("incident %d ignored: %s", incident.id, diagnosis.rule)
+                self.store.set_ignored(incident.id, diagnosis.rule)
+                return
             self.store.set_ready(incident.id, result_of(diagnosis, self.settings.model))
             return
         attempts = self.store.retry_later(incident)

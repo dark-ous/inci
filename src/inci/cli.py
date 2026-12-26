@@ -11,12 +11,14 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from .agent import Ignored
 from .config import Settings
 from .containers import ContainerError
 from .detector import Detector
 from .llm import LLMError, start_session
 from .notify import Notifier, NotifyError, render_text
 from .redact import Redactor
+from .rules import RulesError, read_rules
 from .service import Service, result_of
 from .store import Store
 
@@ -74,7 +76,10 @@ def check(settings: Settings, live: bool) -> int:
         for problem in watcher.api.excess_access():
             show("warn", problem)
     if settings.reading == "agent":
-        show("warn", "INCI_READING=agent skips the rules, so errors wait for the next scan")
+        show(
+            "warn",
+            "INCI_READING=agent skips the built-in detector, so errors wait for the next scan",
+        )
     for path in paths:
         if not os.access(path, os.R_OK):
             show("FAIL", f"cannot read {path}")
@@ -89,6 +94,18 @@ def check(settings: Settings, live: bool) -> int:
             show("warn", f"can also write to {settings.source_dir}; it should be read-only")
         else:
             show("ok", f"can read {settings.source_dir}")
+    if settings.rules_dir:
+        try:
+            rules = read_rules(settings.rules_dir)
+        except RulesError as error:
+            show("FAIL", str(error))
+        else:
+            for name in rules:
+                show("ok", f"using your rules in {name}")
+            if not rules:
+                show("warn", f"no .md files with rules in {settings.rules_dir}")
+            if settings.reading == "rules":
+                show("warn", "your rules can only add new alerts with INCI_READING=both or agent")
     folder = settings.db_path.resolve().parent
     writable = os.access(folder, os.W_OK)
     show("ok" if writable else "FAIL", f"state folder {folder}")
@@ -133,6 +150,9 @@ def investigate_latest(settings: Settings, path: str) -> int:
     except LLMError as error:
         print(error, file=sys.stderr)
         return 1
+    if isinstance(diagnosis, Ignored):
+        print(f"No alert, because of your rule: {diagnosis.rule}")
+        return 0
     store.set_ready(incident_id, result_of(diagnosis, settings.model))
     print(service.redact(render_text(store.get(incident_id))))
     tokens = f"{diagnosis.input_tokens} in, {diagnosis.output_tokens} out"
@@ -153,7 +173,7 @@ def show_incidents(settings: Settings, incident_id: int | None) -> int:
     for item in store.recent():
         seen = datetime.fromtimestamp(item.last_seen).strftime("%Y-%m-%d %H:%M")
         title = ((item.result or {}).get("report") or {}).get("title") or item.signature
-        print(f"#{item.id:<4} {seen}  {item.state:5} {item.count:>5}x  {redact(title)[:100]}")
+        print(f"#{item.id:<4} {seen}  {item.state:7} {item.count:>5}x  {redact(title)[:100]}")
     return 0
 
 

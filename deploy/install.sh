@@ -34,6 +34,12 @@ if [[ ! -e /etc/inci/inci.env ]]; then
     install -m 0600 "$repo/.env.example" /etc/inci/inci.env
 fi
 
+# Your own rules. Not used until INCI_RULES_DIR is set to this folder.
+if [[ ! -d /etc/inci/rules ]]; then
+    install -d -m 0755 /etc/inci/rules
+    install -m 0644 "$repo/rules/example.md" /etc/inci/rules/example.md
+fi
+
 install -m 0644 "$repo/deploy/inci.service" /etc/systemd/system/inci.service
 install -m 0755 "$repo/deploy/inci-wrapper.sh" /usr/local/bin/inci
 systemctl daemon-reload
