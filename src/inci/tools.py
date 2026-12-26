@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +16,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, ValidationError
 
 from .config import Settings
+from .containers import Container, ContainerError, ContainerWatcher, KubernetesApi
 from .redact import Redactor
 
 MAX_OUTPUT = 12_000
@@ -107,14 +108,26 @@ class ServiceStatus(BaseModel):
 
 
 class Toolbox:
-    def __init__(self, settings: Settings, log_paths: Callable[[], list[str]], redact: Redactor):
+    def __init__(
+        self,
+        settings: Settings,
+        log_paths: Callable[[], list[str]],
+        redact: Redactor,
+        containers: Sequence[ContainerWatcher] = (),
+    ):
         self._log_paths = log_paths
+        self._containers = containers
         self._redact = redact
         self._source = settings.source_dir.resolve() if settings.source_dir else None
         self._services = settings.service_names
         tools = [
-            Tool("list_logs", "List the log files you may read.", NoArgs, self._list_logs),
-            Tool("read_log", "Read part of a log file.", ReadLog, self._read_log),
+            Tool(
+                "list_logs",
+                "List the logs you may read: files and containers.",
+                NoArgs,
+                self._list_logs,
+            ),
+            Tool("read_log", "Read part of a log.", ReadLog, self._read_log),
             Tool(
                 "search_log",
                 "Find the most recent log lines containing some text.",
@@ -141,6 +154,15 @@ class Toolbox:
                     Tool("recent_commits", "List the last 15 commits.", NoArgs, self._commits),
                     Tool("show_commit", "Show one commit's diff.", ShowCommit, self._show_commit),
                 ]
+        if containers:
+            tools.append(
+                Tool(
+                    "container_status",
+                    "State, restarts and last exit of each container, and recent cluster events.",
+                    NoArgs,
+                    self._container_status,
+                )
+            )
         if self._services:
             names = ", ".join(self._services)
             tools.append(
@@ -165,7 +187,7 @@ class Toolbox:
                 f"{e['loc'][0] if e['loc'] else ''}: {e['msg']}" for e in error.errors()
             )
             output, failed = f"invalid arguments: {details}", True
-        except (ToolError, TypeError) as error:
+        except (ToolError, ContainerError, TypeError) as error:
             output, failed = str(error), True
         except (OSError, subprocess.SubprocessError) as error:
             output, failed = f"could not read: {type(error).__name__}", True
@@ -181,7 +203,14 @@ class Toolbox:
             raise ToolError("not an allowed log file; use list_logs")
         return path
 
+    def _find_containers(self) -> list[tuple[ContainerWatcher, Container]]:
+        return [(watcher, c) for watcher in self._containers for c in watcher.containers()]
+
     def _log_lines(self, path: str) -> list[str]:
+        if path.startswith(("docker:", "k8s:")):
+            for watcher, container in self._find_containers():
+                if container.name == path:
+                    return watcher.lines(container)
         with open(self._log(path), "rb") as file:
             size = file.seek(0, os.SEEK_END)
             file.seek(max(0, size - MAX_SCAN))
@@ -194,6 +223,7 @@ class Toolbox:
             stat = os.stat(path)
             modified = datetime.fromtimestamp(stat.st_mtime).isoformat(" ", "seconds")
             rows.append(f"{path}  {stat.st_size} bytes  modified {modified}")
+        rows += [f"{c.name}  {c.status}" for _, c in self._find_containers()]
         return "\n".join(rows)
 
     def _read_log(self, path: str, around: str, lines: int) -> str:
@@ -297,6 +327,13 @@ class Toolbox:
             rows.append(
                 f"disk {folder}: {usage.used / usage.total:.0%} used, {usage.free} bytes free"
             )
+        return "\n".join(rows)
+
+    def _container_status(self) -> str:
+        rows = [f"{c.name}  {c.status}" for _, c in self._find_containers()]
+        for watcher in self._containers:
+            if isinstance(watcher.api, KubernetesApi):
+                rows += ["", "Recent cluster events:", *watcher.api.events()]
         return "\n".join(rows)
 
     def _service_status(self, name: str) -> str:

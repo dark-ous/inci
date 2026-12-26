@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .detector import ErrorEvent
-from .scan import SeenLine
 
 MAX_UNREAD = 3000  # kinds of line kept while the AI reader is unavailable
 
@@ -62,6 +61,18 @@ class Incident:
     result: dict | None
 
 
+@dataclass(frozen=True)
+class SeenLine:
+    """Lines of one shape, waiting for the AI reader."""
+
+    id: int
+    source: str
+    identity: str
+    first: str
+    last: str
+    count: int
+
+
 class Store:
     def __init__(self, path: Path | str, clock: Callable[[], float] = time.time):
         self._db = sqlite3.connect(path, isolation_level=None, timeout=10)
@@ -86,6 +97,9 @@ class Store:
             "DO UPDATE SET inode=excluded.inode, offset=excluded.offset",
             (path, inode, offset),
         )
+
+    def forget_position(self, path: str) -> None:
+        self._db.execute("DELETE FROM positions WHERE path=?", (path,))
 
     # Incidents
 

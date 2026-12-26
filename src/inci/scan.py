@@ -5,13 +5,14 @@ slower and slower. Lines are condensed first, so a busy log stays affordable.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from pydantic import BaseModel, Field, ValidationError
 
 from .detector import ErrorEvent, make_event, shape_of
 from .llm import LLMError, Session, ToolResult, ToolSpec
 from .redact import Redactor
+from .store import SeenLine
 from .tools import clean_schema
 
 MAX_CHARS = 60_000
@@ -48,16 +49,6 @@ class Problems(BaseModel):
 
 
 REPORT = ToolSpec("report_problems", "Report what you found.", clean_schema(Problems))
-
-
-@dataclass(frozen=True)
-class SeenLine:
-    id: int
-    source: str
-    identity: str
-    first: str
-    last: str
-    count: int
 
 
 class LineBuffer:

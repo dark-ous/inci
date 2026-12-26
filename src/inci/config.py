@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_MODELS = {"claude": "claude-opus-5-6", "gemini": "gemini-3.8-flash"}
@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     source_dir: Path | None = Field(None, validation_alias="INCI_SOURCE_DIR")
     services: str = Field("", validation_alias="INCI_SERVICES")
 
+    docker_url: str = Field("http://127.0.0.1:9375", validation_alias="INCI_DOCKER_URL")
+    docker_containers: str = Field("", validation_alias="INCI_DOCKER_CONTAINERS")
+    k8s_pods: str = Field("", validation_alias="INCI_K8S_PODS")
+    k8s_api_url: str = Field("", validation_alias="INCI_K8S_API_URL")
+    k8s_token_file: str = Field("", validation_alias="INCI_K8S_TOKEN_FILE")
+    k8s_ca_file: str = Field("", validation_alias="INCI_K8S_CA_FILE")
+
     reading: Literal["rules", "agent", "both"] = Field("rules", validation_alias="INCI_READING")
     scan_minutes: float = Field(15, gt=0, validation_alias="INCI_SCAN_MINUTES")
     max_scans_per_day: int = Field(100, ge=0, validation_alias="INCI_MAX_SCANS_PER_DAY")
@@ -50,6 +57,35 @@ class Settings(BaseSettings):
             if not Path(pattern).is_absolute():
                 raise ValueError(f"log path must be absolute: {pattern}")
         return value
+
+    @field_validator("docker_url")
+    @classmethod
+    def _no_socket(cls, value: str) -> str:
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("use the read-only filter in deploy/docker, not the Docker socket")
+        return value
+
+    @field_validator("k8s_pods")
+    @classmethod
+    def _namespaced(cls, value: str) -> str:
+        for pattern in _split(value):
+            namespace, _, pod = pattern.partition("/")
+            if not namespace or not pod or "*" in namespace:
+                raise ValueError("write each entry as namespace/pod, e.g. shop/*")
+        return value
+
+    @field_validator("k8s_api_url")
+    @classmethod
+    def _k8s_https(cls, value: str) -> str:
+        if value and not value.startswith("https://"):
+            raise ValueError("must be an https:// URL")
+        return value
+
+    @model_validator(mode="after")
+    def _k8s_complete(self) -> "Settings":
+        if self.k8s_pods and not (self.k8s_api_url and self.k8s_token_file):
+            raise ValueError("INCI_K8S_PODS also needs INCI_K8S_API_URL and INCI_K8S_TOKEN_FILE")
+        return self
 
     @field_validator("discord_webhook_url", "heartbeat_url")
     @classmethod
@@ -74,6 +110,14 @@ class Settings(BaseSettings):
     @property
     def log_patterns(self) -> list[str]:
         return _split(self.log_files)
+
+    @property
+    def docker_patterns(self) -> list[str]:
+        return _split(self.docker_containers)
+
+    @property
+    def k8s_patterns(self) -> list[str]:
+        return _split(self.k8s_pods)
 
     @property
     def service_names(self) -> list[str]:
