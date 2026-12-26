@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role="img" aria-label="Inci logo">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#58b4ff"/>
+      <stop offset="1" stop-color="#2348ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="196" height="196" rx="50" fill="#fff" stroke="#cddcff" stroke-width="3"/>
+  <circle cx="100" cy="58" r="21" fill="#e5383b"/>
+  <rect x="81" y="89" width="38" height="68" rx="19" fill="url(#g)"/>
+</svg>
