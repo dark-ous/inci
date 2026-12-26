@@ -1,6 +1,7 @@
 """The investigation loop: let the model gather evidence, then check what it claims."""
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -32,6 +33,7 @@ say so, use low confidence, and list what a person should check. A wrong confide
 more than an honest "unknown". Suggest the smallest safe fix, and warn about any step that
 could lose data or cause downtime."""
 
+MAX_SECONDS = 300  # for one investigation, checked between turns
 LAST_TURN = "This is your last turn. Call submit_report now with what you know."
 
 Category = Literal[
@@ -61,6 +63,7 @@ class Diagnosis:
     steps: int
     input_tokens: int
     output_tokens: int
+    model: str = ""
 
 
 SUBMIT = ToolSpec("submit_report", "Submit the final report.", clean_schema(Report))
@@ -133,8 +136,11 @@ def investigate(
     text, results = briefing, []
     input_tokens = output_tokens = 0
     rejected = False
+    deadline = time.monotonic() + MAX_SECONDS
 
     for step in range(1, max_steps + 1):
+        if time.monotonic() > deadline:
+            raise LLMError(f"no report after {MAX_SECONDS} seconds")
         if step == max_steps:
             text = f"{text}\n\n{LAST_TURN}".strip()
         turn = session.send(text, results)

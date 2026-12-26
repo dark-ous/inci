@@ -6,6 +6,8 @@ from typing import Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Used when the main model is overloaded, out of quota or too slow.
+BACKUP_MODELS = {"claude": "claude-haiku-5-5", "gemini": "gemini-3.5-flash-lite"}
 DEFAULT_MODELS = {"claude": "claude-opus-5-6", "gemini": "gemini-3.8-flash"}
 
 
@@ -22,6 +24,7 @@ class Settings(BaseSettings):
     model_override: str = Field("", validation_alias="INCI_MODEL")
     anthropic_api_key: SecretStr = Field(SecretStr(""), validation_alias="ANTHROPIC_API_KEY")
     gemini_api_key: SecretStr = Field(SecretStr(""), validation_alias="GEMINI_API_KEY")
+    backup_model_override: str = Field("", validation_alias="INCI_BACKUP_MODEL")
     discord_webhook_url: SecretStr = Field(SecretStr(""), validation_alias="DISCORD_WEBHOOK_URL")
 
     discord_bot_token: SecretStr = Field(SecretStr(""), validation_alias="DISCORD_BOT_TOKEN")
@@ -106,6 +109,12 @@ class Settings(BaseSettings):
     @property
     def model(self) -> str:
         return self.model_override or DEFAULT_MODELS[self.provider]
+
+    @property
+    def backup_model(self) -> str:
+        """Empty if switched off."""
+        chosen = self.backup_model_override or BACKUP_MODELS[self.provider]
+        return "" if chosen.lower() == "off" else chosen
 
     @property
     def scan_model(self) -> str:

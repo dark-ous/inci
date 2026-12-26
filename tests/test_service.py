@@ -37,13 +37,17 @@ class Model:
 
     found = ()
     ignore = None
+    broken = ()
 
     def __call__(self, settings, system, tools, model=""):
         self.tools = [tool.name for tool in tools]
         self.system = system
+        self.used = [*getattr(self, "used", []), model]
         return self
 
     def send(self, text="", results=None):
+        if self.used[-1] in self.broken:
+            raise LLMError("overloaded")
         if self.error:
             raise self.error
         if self.tools == ["report_problems"]:
@@ -60,7 +64,10 @@ def world(tmp_path, make_settings, monkeypatch):
     path = tmp_path / "app.log"
     path.touch()
 
+    log_path = path
+
     class World:
+        path = log_path
         clock, inbox, model = Clock(), Inbox(), Model()
 
         def start(self, **settings):
@@ -162,6 +169,42 @@ def test_an_invented_rule_cannot_silence_an_error(world, rules, monkeypatch):
 def test_ignoring_is_not_offered_without_rules(world):
     world.start().log("ERROR boom")
     assert "ignore_incident" not in world.model.tools and len(world.inbox.sent) == 1
+
+
+def test_backup_model_takes_over_and_the_failed_one_rests(world):
+    world.model.broken = ("main",)
+    world.start(model_override="main", backup_model_override="spare").log("ERROR boom")
+    assert world.model.used == ["main", "spare"]
+    assert world.inbox.sent[0].result["model"] == "spare"
+    world.log("ERROR other")
+    assert world.model.used == ["main", "spare", "spare"]
+    world.service._resting["main"] = 0  # the rest is over
+    world.model.broken = ()
+    world.log("ERROR third")
+    assert world.model.used[-1] == "main" and len(world.inbox.sent) == 3
+
+
+def test_backup_can_be_switched_off(world):
+    world.model.broken = ("main",)
+    world.start(model_override="main", backup_model_override="off").log("ERROR boom")
+    assert set(world.model.used) == {"main"} and world.inbox.sent == []
+
+
+def test_stopping_interrupts_a_slow_request(world, monkeypatch):
+    monkeypatch.setattr("signal.signal", lambda *_: None)
+
+    def slow(text="", results=None):
+        world.service._on_signal()  # the signal arrives while the model is thinking
+
+    world.start()
+    world.model.send = slow
+    with open(world.path, "a") as file:
+        file.write("ERROR boom\n")
+    monkeypatch.setattr(world.service._stop, "wait", lambda _: None)
+    world.service.run()
+    (incident,) = world.store.recent()
+    assert (incident.state, incident.attempts) == ("new", 0)
+    assert world.service._asking is False
 
 
 def test_daily_limit_still_alerts(world):

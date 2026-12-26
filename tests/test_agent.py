@@ -114,3 +114,9 @@ def test_schemas_use_only_portable_keywords(run):
     assert specs[-1] is SUBMIT
     used = {key for spec in specs for key in keys(spec.schema)}
     assert used <= {"type", "description", "enum", "items", "required"}
+
+
+def test_gives_up_when_it_takes_too_long(run, monkeypatch):
+    monkeypatch.setattr("inci.agent.MAX_SECONDS", -1)
+    with pytest.raises(LLMError, match="seconds"):
+        run(Script([report()]))
