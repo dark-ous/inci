@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     source_dir: Path | None = Field(None, validation_alias="INCI_SOURCE_DIR")
     services: str = Field("", validation_alias="INCI_SERVICES")
 
+    reading: Literal["rules", "agent", "both"] = Field("rules", validation_alias="INCI_READING")
+    scan_minutes: float = Field(15, gt=0, validation_alias="INCI_SCAN_MINUTES")
+    max_scans_per_day: int = Field(100, ge=0, validation_alias="INCI_MAX_SCANS_PER_DAY")
+    scan_model_override: str = Field("", validation_alias="INCI_SCAN_MODEL")
+
     max_investigations_per_day: int = Field(
         20, ge=0, validation_alias="INCI_MAX_INVESTIGATIONS_PER_DAY"
     )
@@ -56,6 +61,10 @@ class Settings(BaseSettings):
     @property
     def model(self) -> str:
         return self.model_override or DEFAULT_MODELS[self.provider]
+
+    @property
+    def scan_model(self) -> str:
+        return self.scan_model_override or self.model
 
     @property
     def api_key(self) -> str:

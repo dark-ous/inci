@@ -10,9 +10,11 @@ import httpx2
 
 from .agent import SYSTEM, Diagnosis, investigate, tool_specs
 from .config import Settings
+from .detector import ErrorEvent, LineReader
 from .llm import LLMError, Session, start_session
 from .notify import Notifier, NotifyError
 from .redact import Redactor
+from .scan import REPORT, SCAN_SYSTEM, LineBuffer, scan
 from .store import Incident, Store
 from .tools import Toolbox
 from .watcher import Watcher
@@ -34,7 +36,9 @@ class Service:
         self.settings = settings
         self.store = store
         self.redact = Redactor(settings.secrets)
-        self.watcher = Watcher(settings.log_patterns, store)
+        self._buffer = LineBuffer() if settings.reading != "rules" else None
+        self._next_scan = time.monotonic() + settings.scan_minutes * 60
+        self.watcher = Watcher(settings.log_patterns, store, self._new_reader)
         self.toolbox = Toolbox(settings, self.watcher.paths, self.redact)
         self.notifier = notifier or Notifier(settings, self.redact)
         self._session_factory = session_factory
@@ -52,11 +56,13 @@ class Service:
         log.info("stopped")
 
     def tick(self) -> None:
-        for event in self.watcher.poll():
-            incident_id, is_new = self.store.record(event, self.settings.quiet_minutes * 60)
-            if is_new:
-                log.info("incident %d opened in %s", incident_id, event.source)
+        self._record(self.watcher.poll())
+        if self._buffer:
+            self.store.add_unread(self._buffer.drain())
         self.watcher.commit()
+        if self._buffer and time.monotonic() >= self._next_scan:
+            self._next_scan = time.monotonic() + self.settings.scan_minutes * 60
+            self._scan()
         if incident := self.store.next_in_state("new"):
             self._investigate(incident)
         while incident := self.store.next_in_state("ready"):
@@ -67,6 +73,37 @@ class Service:
                 self.store.retry_later(incident)
             else:
                 self.store.set_sent(incident.id)
+
+    def _new_reader(self, source: str, identity: str = "") -> LineReader:
+        on_line = self._buffer.add if self._buffer else None
+        return LineReader(source, identity, self.settings.reading != "agent", on_line)
+
+    def _record(self, events: list[ErrorEvent]) -> None:
+        for event in events:
+            incident_id, is_new = self.store.record(event, self.settings.quiet_minutes * 60)
+            if is_new:
+                log.info("incident %d opened in %s", incident_id, event.source)
+
+    def _scan(self) -> None:
+        """Let the model read the new lines. On failure they wait for the next scan."""
+        lines = self.store.unread()
+        if not lines:
+            return
+        if not self.store.try_use_scan(self.settings.max_scans_per_day):
+            log.warning("daily scan limit reached; %d kinds of line are waiting", len(lines))
+            return
+        try:
+            session = self._session_factory(
+                self.settings, SCAN_SYSTEM, [REPORT], self.settings.scan_model
+            )
+            reported = self.store.active_signatures(self.settings.quiet_minutes * 60)
+            events = scan(session, self.redact, lines, reported)
+        except LLMError as error:
+            log.warning("scan failed: %s", error)
+            return
+        log.info("read %d kinds of line, found %d problems", len(lines), len(events))
+        self._record(events)
+        self.store.clear_unread()
 
     def diagnose(self, incident: Incident) -> Diagnosis:
         session = self._session_factory(self.settings, SYSTEM, tool_specs(self.toolbox))

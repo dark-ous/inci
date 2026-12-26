@@ -4,9 +4,10 @@ import glob
 import logging
 import os
 import time
+from collections.abc import Callable
 from typing import BinaryIO
 
-from .detector import Detector, ErrorEvent
+from .detector import ErrorEvent, LineReader
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -18,13 +19,13 @@ FORGET_SECONDS = 60.0  # keep a deleted file open this long, in case it is still
 
 
 class _Tail:
-    def __init__(self, path: str, handle: BinaryIO, offset: int, now: float):
+    def __init__(self, path: str, handle: BinaryIO, offset: int, now: float, reader: LineReader):
         self.path = path
         self.handle = handle
         self.inode = os.fstat(handle.fileno()).st_ino
         self.offset = offset
         self.partial = b""
-        self.detector = Detector(path)
+        self.reader = reader
         self.last_data = now
         self.saved_offset: int | None = None
 
@@ -43,19 +44,25 @@ class _Tail:
                 self.partial = b""
             for line in lines:
                 text = line[:MAX_LINE].decode("utf-8", "replace").rstrip("\r")
-                events.append(self.detector.feed(text))
+                events.append(self.reader.feed(text))
         elif now - self.last_data >= SETTLE_SECONDS:
-            events.append(self.detector.flush())
+            events.append(self.reader.flush())
         return [event for event in events if event]
 
     @property
     def safe_offset(self) -> int | None:
         """Where a restart can resume, or None while an error is still being collected."""
-        return None if self.detector.pending else self.offset - len(self.partial)
+        return None if self.reader.pending else self.offset - len(self.partial)
 
 
 class Watcher:
-    def __init__(self, patterns: list[str], store: Store):
+    def __init__(
+        self,
+        patterns: list[str],
+        store: Store,
+        new_reader: Callable[[str], LineReader] = LineReader,
+    ):
+        self._new_reader = new_reader
         self._patterns = patterns
         self._store = store
         self._tails: dict[str, _Tail] = {}
@@ -99,17 +106,17 @@ class Watcher:
         try:
             rotated = os.stat(path).st_ino != tail.inode
         except FileNotFoundError:
-            if now - tail.last_data > FORGET_SECONDS and not tail.detector.pending:
+            if now - tail.last_data > FORGET_SECONDS and not tail.reader.pending:
                 tail.handle.close()
                 del self._tails[path]
             return events
         if rotated:
             while more := tail.read(now):
                 events += more
-            if last := tail.detector.flush():
+            if last := tail.reader.flush():
                 events.append(last)
             tail.handle.close()
-            tail = self._tails[path] = _Tail(path, open(path, "rb"), 0, now)
+            tail = self._tails[path] = _Tail(path, open(path, "rb"), 0, now, self._new_reader(path))
             events += tail.read(now)
         return events
 
@@ -124,4 +131,4 @@ class Watcher:
             # Skip history on the very first run; read files that appear later in full.
             skip = self._first_poll or path in self._skip_history
             start = stat.st_size if skip else 0
-        return _Tail(path, handle, start, now)
+        return _Tail(path, handle, start, now, self._new_reader(path))

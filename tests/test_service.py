@@ -35,12 +35,18 @@ class Inbox:
 class Model:
     error = None
 
-    def __call__(self, *args):
+    found = ()
+
+    def __call__(self, settings, system, tools, model=""):
+        self.tools = [tool.name for tool in tools]
         return self
 
     def send(self, text="", results=None):
         if self.error:
             raise self.error
+        if self.tools == ["report_problems"]:
+            self.read = text
+            return Turn("", [ToolCall("1", "report_problems", {"problems": list(self.found)})])
         return Turn("", [ToolCall("1", "submit_report", REPORT)])
 
 
@@ -78,6 +84,38 @@ def test_error_becomes_one_alert(world):
     (incident,) = world.inbox.sent
     assert incident.result["report"]["confidence"] == "high"
     assert world.store.get(incident.id).count == 3
+
+
+QUIET = "INFO payment declined for order 7"
+
+
+def test_agent_reading_finds_what_rules_miss(world):
+    world.model.found = [{"line": 1, "reason": "Payments fail."}]
+    world.start(reading="agent", scan_minutes=1e-9).log(QUIET)
+    (incident,) = world.inbox.sent
+    assert incident.signature == QUIET and "Payments fail." in incident.text
+
+
+def test_agent_mode_bypasses_the_rules_and_both_uses_them(world):
+    world.start(reading="agent", scan_minutes=60).log("ERROR boom")
+    assert world.inbox.sent == [] and world.store.unread()
+    world.store.clear_unread()
+    world.start(reading="both", scan_minutes=60).log("ERROR boom")
+    assert len(world.inbox.sent) == 1 and world.store.unread()
+
+
+def test_failed_or_over_limit_scan_keeps_the_lines(world):
+    world.model.error = LLMError("down")
+    world.start(reading="agent", scan_minutes=1e-9).log(QUIET)
+    assert world.store.unread()
+    world.model.error = None
+    world.start(reading="agent", scan_minutes=1e-9, max_scans_per_day=0).tick()
+    assert world.store.unread() and world.inbox.sent == []
+
+
+def test_rules_mode_never_stores_ordinary_lines(world):
+    world.start().log(QUIET)
+    assert world.store.unread() == []
 
 
 def test_daily_limit_still_alerts(world):
