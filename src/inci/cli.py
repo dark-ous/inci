@@ -12,6 +12,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .config import Settings
+from .containers import ContainerError
 from .detector import Detector
 from .llm import LLMError, start_session
 from .notify import Notifier, NotifyError, render_text
@@ -58,8 +59,22 @@ def check(settings: Settings, live: bool) -> int:
     store = Store(":memory:")
     service = Service(settings, store)
     paths = service.watcher.paths()
-    if not paths:
+    if not paths and (settings.log_patterns or not service.containers):
         show("FAIL", "INCI_LOG_FILES matches no files this user can see")
+    for watcher in service.containers:
+        try:
+            containers = watcher.containers()
+        except ContainerError as error:
+            show("FAIL", str(error))
+            continue
+        for container in containers:
+            show("ok", f"can see {container.name}")
+        if not containers:
+            show("warn", f"no matching {watcher.api.label} containers are running")
+        for problem in watcher.api.excess_access():
+            show("warn", problem)
+    if settings.reading == "agent":
+        show("warn", "INCI_READING=agent skips the rules, so errors wait for the next scan")
     for path in paths:
         if not os.access(path, os.R_OK):
             show("FAIL", f"cannot read {path}")
@@ -169,7 +184,9 @@ def main() -> None:
         raise SystemExit(investigate_latest(settings, args.log))
     if args.command == "incidents":
         raise SystemExit(show_incidents(settings, args.id))
-    if not settings.log_patterns:
-        print("Set INCI_LOG_FILES first, then run: inci check", file=sys.stderr)
+    if not (settings.log_patterns or settings.docker_patterns or settings.k8s_patterns):
+        print(
+            "Set INCI_LOG_FILES or a container setting first, then run: inci check", file=sys.stderr
+        )
         raise SystemExit(2)
     Service(settings, Store(settings.db_path)).run()

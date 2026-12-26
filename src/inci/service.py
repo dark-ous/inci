@@ -10,6 +10,7 @@ import httpx2
 
 from .agent import SYSTEM, Diagnosis, investigate, tool_specs
 from .config import Settings
+from .containers import container_watchers
 from .detector import ErrorEvent, LineReader
 from .llm import LLMError, Session, start_session
 from .notify import Notifier, NotifyError
@@ -39,7 +40,8 @@ class Service:
         self._buffer = LineBuffer() if settings.reading != "rules" else None
         self._next_scan = time.monotonic() + settings.scan_minutes * 60
         self.watcher = Watcher(settings.log_patterns, store, self._new_reader)
-        self.toolbox = Toolbox(settings, self.watcher.paths, self.redact)
+        self.containers = container_watchers(settings, store, self._new_reader)
+        self.toolbox = Toolbox(settings, self.watcher.paths, self.redact, self.containers)
         self.notifier = notifier or Notifier(settings, self.redact)
         self._session_factory = session_factory
         self._stop = threading.Event()
@@ -56,10 +58,13 @@ class Service:
         log.info("stopped")
 
     def tick(self) -> None:
-        self._record(self.watcher.poll())
+        watchers = [self.watcher, *self.containers]
+        for watcher in watchers:
+            self._record(watcher.poll())
         if self._buffer:
             self.store.add_unread(self._buffer.drain())
-        self.watcher.commit()
+        for watcher in watchers:
+            watcher.commit()
         if self._buffer and time.monotonic() >= self._next_scan:
             self._next_scan = time.monotonic() + self.settings.scan_minutes * 60
             self._scan()

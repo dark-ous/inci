@@ -1,0 +1,40 @@
+# Read-only access for Inci in one namespace: pods, their logs and events.
+# No secrets, no exec, no changes. Setup, and how to add namespaces: docs/DEPLOY.md
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inci-reader
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: inci-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: inci-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: inci-reader
+subjects:
+  - kind: ServiceAccount
+    name: inci-reader
+---
+# A long-lived token, because Inci runs outside the cluster.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: inci-reader-token
+  annotations:
+    kubernetes.io/service-account.name: inci-reader
+type: kubernetes.io/service-account-token

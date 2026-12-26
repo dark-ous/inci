@@ -75,7 +75,7 @@ def _squash(text: str) -> str:
 
 def _briefing(incident: Incident, previous: list[Incident]) -> str:
     parts = [
-        f"Log file: {incident.source}",
+        f"Log: {incident.source}",
         f"Occurrences so far: {incident.count}",
         f"Error:\n<log>\n{incident.text}\n</log>",
     ]
