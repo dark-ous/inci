@@ -37,7 +37,7 @@
 Inci lives on your server and watches your app's logs: files, Docker or Kubernetes. When something breaks, it
 investigates the way an engineer would: it reads the logs, the code, recent commits and the
 state of the server. Then it posts the **root cause, the evidence and a suggested fix** to
-Discord. It cannot change anything, so the fix is always yours to apply.
+Discord. It cannot change your server, so the fix is always yours to apply.
 
 ## Features
 
@@ -96,9 +96,22 @@ their folder:
 
 <p align="center"><img src="docs/media/alert.png" alt="An alert with the root cause, evidence, suggested fix and confidence" width="760" /></p>
 
+- **Draft pull requests, when you ask.** `inci pr 12` proposes a small fix, shows the exact
+  diff, and opens a draft on GitHub only after you say yes.
 - **Discord alerts**, retried until delivered, even after a restart.
 - **Still alerts without a diagnosis** if the model is down or the daily limit is reached.
 - **Claude or Gemini**, switched with one line in `.env`.
+
+### It learns when it was wrong
+
+React with ✅ or ❌ on the alert, or say what the cause really was:
+
+```bash
+inci feedback 12 wrong "the cache was full, not the database"
+```
+
+The next time that error appears, the agent sees your correction. `inci stats` shows how often
+diagnoses were right, by confidence and by model.
 
 <sub>The pictures and video are illustrations, based on a failure from the benchmark.</sub>
 
@@ -136,6 +149,9 @@ Without a Discord webhook, the report is printed in terminal 1.
 | `inci check --live` | Check settings and permissions, call the model once, post a test message |
 | `inci investigate app.log` | Diagnose the newest error in a log now |
 | `inci incidents` | List recent incidents, or show one by number |
+| `inci feedback 12 right` | Say if a diagnosis was `right` or `wrong`, with an optional note |
+| `inci stats` | Show how often diagnoses were right |
+| `inci pr 12` | Draft a pull request with a fix, after you approve the diff |
 
 To run it for real, follow **[the VPS guide](docs/DEPLOY.md)**. It takes one install script and
 sets up a locked-down systemd service.
@@ -154,6 +170,8 @@ sets up a locked-down systemd service.
 | Secrets reach the model or Discord | Common credentials and emails are masked, and secret-looking files are refused |
 | Instructions planted in logs | Log text is marked as untrusted, tools are allowlisted, and a person applies every fix |
 | Container access is too powerful | No Docker socket and no `kubectl`. Docker goes through a filter that allows only listing containers and reading logs; Kubernetes uses an account that cannot see secrets or change anything |
+| A bad or malicious code change | Pull requests are drafted only when you run `inci pr`, and sent only after you approve the diff. Changes are small, and hidden files such as `.github` are off limits |
+| Log data in a public repository | Pull requests leave out the log lines, and you see the full text first |
 | Runaway cost | Daily limits for investigations and AI readings, a step limit and grouping |
 
 Masking works by pattern, so it cannot catch every secret. Log excerpts and source code are
@@ -175,6 +193,7 @@ Results are not published yet.
 ## Limits
 
 - It does not read journald.
+- `inci pr` does not run the code it proposes. Your tests and your review do that.
 - Your `.md` rules are followed by a model, so they are not a guarantee. Test important ones.
 - In `agent` mode, an error waits for the next reading. Use `both` for instant alerts.
 - Container logs are checked every 5 seconds. A pod that is deleted between two checks can take
