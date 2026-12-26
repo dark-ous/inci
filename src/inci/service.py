@@ -1,0 +1,115 @@
+"""The long-running loop: watch, investigate, notify."""
+
+import logging
+import signal
+import threading
+import time
+from collections.abc import Callable
+
+import httpx2
+
+from .agent import SYSTEM, Diagnosis, investigate, tool_specs
+from .config import Settings
+from .llm import LLMError, Session, start_session
+from .notify import Notifier, NotifyError
+from .redact import Redactor
+from .store import Incident, Store
+from .tools import Toolbox
+from .watcher import Watcher
+
+log = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 3
+HEARTBEAT_SECONDS = 60
+
+
+class Service:
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        notifier: Notifier | None = None,
+        session_factory: Callable[..., Session] = start_session,
+    ):
+        self.settings = settings
+        self.store = store
+        self.redact = Redactor(settings.secrets)
+        self.watcher = Watcher(settings.log_patterns, store)
+        self.toolbox = Toolbox(settings, self.watcher.paths, self.redact)
+        self.notifier = notifier or Notifier(settings, self.redact)
+        self._session_factory = session_factory
+        self._stop = threading.Event()
+        self._last_heartbeat = float("-inf")
+
+    def run(self) -> None:
+        for name in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(name, lambda *_: self._stop.set())
+        log.info("watching %d log files with %s", len(self.watcher.paths()), self.settings.model)
+        while not self._stop.is_set():
+            self.tick()
+            self._heartbeat()
+            self._stop.wait(self.settings.poll_seconds)
+        log.info("stopped")
+
+    def tick(self) -> None:
+        for event in self.watcher.poll():
+            incident_id, is_new = self.store.record(event, self.settings.quiet_minutes * 60)
+            if is_new:
+                log.info("incident %d opened in %s", incident_id, event.source)
+        self.watcher.commit()
+        if incident := self.store.next_in_state("new"):
+            self._investigate(incident)
+        while incident := self.store.next_in_state("ready"):
+            try:
+                self.notifier.send(incident)
+            except NotifyError as error:
+                log.warning("incident %d not sent: %s", incident.id, error)
+                self.store.retry_later(incident)
+            else:
+                self.store.set_sent(incident.id)
+
+    def diagnose(self, incident: Incident) -> Diagnosis:
+        session = self._session_factory(self.settings, SYSTEM, tool_specs(self.toolbox))
+        previous = self.store.previous(incident)
+        return investigate(
+            session, self.toolbox, self.redact, incident, previous, self.settings.max_steps
+        )
+
+    def _investigate(self, incident: Incident) -> None:
+        if not self.store.try_use_investigation(self.settings.max_investigations_per_day):
+            self.store.set_ready(incident.id, {"reason": "daily investigation limit reached"})
+            return
+        try:
+            diagnosis = self.diagnose(incident)
+        except LLMError as error:
+            reason = str(error)
+        except Exception as error:  # one bad incident must not stop the watcher
+            log.exception("incident %d failed", incident.id)
+            reason = f"internal error: {type(error).__name__}"
+        else:
+            self.store.set_ready(incident.id, result_of(diagnosis, self.settings.model))
+            return
+        attempts = self.store.retry_later(incident)
+        log.warning("incident %d attempt %d failed: %s", incident.id, attempts, reason)
+        if attempts >= MAX_ATTEMPTS:
+            self.store.set_ready(incident.id, {"reason": self.redact(reason)})
+
+    def _heartbeat(self) -> None:
+        url = self.settings.heartbeat_url.get_secret_value()
+        if not url or time.monotonic() - self._last_heartbeat < HEARTBEAT_SECONDS:
+            return
+        self._last_heartbeat = time.monotonic()
+        try:
+            httpx2.get(url, timeout=5)
+        except httpx2.HTTPError as error:
+            log.warning("heartbeat failed: %s", type(error).__name__)
+
+
+def result_of(diagnosis: Diagnosis, model: str) -> dict:
+    return {
+        "report": diagnosis.report.model_dump(),
+        "model": model,
+        "steps": diagnosis.steps,
+        "input_tokens": diagnosis.input_tokens,
+        "output_tokens": diagnosis.output_tokens,
+    }
