@@ -1,7 +1,11 @@
+import time
+
 from google import genai
 from google.genai import types
 
 from .base import REQUEST_TIMEOUT, LLMError, ToolCall, ToolResult, ToolSpec, Turn
+
+RETRY_SECONDS = 2.0
 
 
 class GeminiSession:
@@ -18,7 +22,13 @@ class GeminiSession:
         if not api_key:
             raise LLMError("GEMINI_API_KEY is not set")
         self._client = genai.Client(
-            api_key=api_key, http_options=types.HttpOptions(base_url=base_url)
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                base_url=base_url,
+                # The SDK waits as long as the server asks, which is hours once a daily quota is
+                # used up. So it must not retry; _create does.
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
         )
         self._history: list[dict] = []
         self._request = {
@@ -52,15 +62,7 @@ class GeminiSession:
                 {"type": "user_input", "content": [{"type": "text", "text": text}]}
             )
 
-        try:
-            response = self._client.interactions.create(
-                input=self._history, timeout=REQUEST_TIMEOUT, **self._request
-            )
-        except Exception as error:  # the SDK raises several unrelated types here
-            status = getattr(error, "status_code", None) or getattr(error, "code", None)
-            detail = f"HTTP {status}" if status else type(error).__name__
-            raise LLMError(f"Gemini request failed: {detail}") from error
-
+        response = self._create()
         if response.status not in ("requires_action", "completed"):
             raise LLMError(f"Gemini stopped early: {response.status}")
         steps = response.steps or []
@@ -80,3 +82,19 @@ class GeminiSession:
             output_tokens=((usage and usage.total_output_tokens) or 0)
             + ((usage and usage.total_thought_tokens) or 0),
         )
+
+    def _create(self):
+        for last_try in (False, True):
+            try:
+                return self._client.interactions.create(
+                    input=self._history, timeout=REQUEST_TIMEOUT, **self._request
+                )
+            except Exception as error:  # the SDK raises several unrelated types here
+                status = getattr(error, "status_code", None) or getattr(error, "code", None)
+                if not last_try and isinstance(status, int) and status >= 500:
+                    time.sleep(RETRY_SECONDS)
+                    continue
+                detail = f"HTTP {status}" if status else type(error).__name__
+                if status == 429:
+                    detail += " (rate limit or quota reached)"
+                raise LLMError(f"Gemini request failed: {detail}") from error

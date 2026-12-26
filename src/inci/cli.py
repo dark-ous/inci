@@ -161,7 +161,7 @@ def investigate_latest(settings: Settings, path: str) -> int:
     if isinstance(diagnosis, Ignored):
         print(f"No alert, because of your rule: {diagnosis.rule}")
         return 0
-    store.set_ready(incident_id, result_of(diagnosis, settings.model))
+    store.set_ready(incident_id, result_of(diagnosis))
     print(service.redact(render_text(store.get(incident_id))))
     tokens = f"{diagnosis.input_tokens} in, {diagnosis.output_tokens} out"
     print(f"\n{diagnosis.steps} steps, tokens: {tokens}")

@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Protocol
 
-REQUEST_TIMEOUT = 300.0  # seconds
+REQUEST_TIMEOUT = 90.0  # seconds; one slow answer must not hold up other alerts
 
 
 class LLMError(Exception):

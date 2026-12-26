@@ -5,6 +5,8 @@ import signal
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
+from typing import TypeVar
 
 import httpx2
 
@@ -23,9 +25,15 @@ from .tools import Toolbox
 from .watcher import Watcher
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 MAX_ATTEMPTS = 3
 HEARTBEAT_SECONDS = 60
+REST_SECONDS = 600  # how long a model that failed is left alone, if there is a backup
+
+
+class _Stopped(BaseException):
+    """Ends a slow model request at shutdown. Not an Exception, so nothing swallows it."""
 
 
 class Service:
@@ -49,17 +57,46 @@ class Service:
         self.reactions = Reactions(settings, store)
         self._session_factory = session_factory
         self._stop = threading.Event()
+        self._asking = False
+        self._resting: dict[str, float] = {}
         self._last_heartbeat = float("-inf")
 
     def run(self) -> None:
         for name in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(name, lambda *_: self._stop.set())
+            signal.signal(name, self._on_signal)
         log.info("watching %d log files with %s", len(self.watcher.paths()), self.settings.model)
         while not self._stop.is_set():
-            self.tick()
+            try:
+                self.tick()
+            except _Stopped:
+                break  # the unfinished incident is picked up at the next start
             self._heartbeat()
             self._stop.wait(self.settings.poll_seconds)
         log.info("stopped")
+
+    def _on_signal(self, *_) -> None:
+        self._stop.set()
+        if self._asking:
+            raise _Stopped
+
+    def _ask(self, main_model: str, use: Callable[[str], T]) -> T:
+        """Run `use` with the main model, or with the backup if that fails or did recently."""
+        models = list(dict.fromkeys(m for m in (main_model, self.settings.backup_model) if m))
+        now = time.monotonic()
+        ready = [m for m in models if self._resting.get(m, now) <= now] or models
+        self._asking = True
+        try:
+            for model in ready:
+                try:
+                    return use(model)
+                except LLMError as error:
+                    self._resting[model] = time.monotonic() + REST_SECONDS
+                    if model == ready[-1]:
+                        raise
+                    log.warning("%s failed (%s); trying the backup model", model, error)
+        finally:
+            self._asking = False
+        raise AssertionError("no model")
 
     def tick(self) -> None:
         watchers = [self.watcher, *self.containers]
@@ -104,13 +141,15 @@ class Service:
         if not self.store.try_use_scan(self.settings.max_scans_per_day):
             log.warning("daily scan limit reached; %d kinds of line are waiting", len(lines))
             return
+        system = with_rules(SCAN_SYSTEM, self.rules.text())
+        reported = self.store.active_signatures(self.settings.quiet_minutes * 60)
+
+        def use(model: str) -> list[ErrorEvent]:
+            session = self._session_factory(self.settings, system, [REPORT], model)
+            return scan(session, self.redact, lines, reported)
+
         try:
-            system = with_rules(SCAN_SYSTEM, self.rules.text())
-            session = self._session_factory(
-                self.settings, system, [REPORT], self.settings.scan_model
-            )
-            reported = self.store.active_signatures(self.settings.quiet_minutes * 60)
-            events = scan(session, self.redact, lines, reported)
+            events = self._ask(self.settings.scan_model, use)
         except LLMError as error:
             log.warning("scan failed: %s", error)
             return
@@ -121,11 +160,17 @@ class Service:
     def diagnose(self, incident: Incident) -> Diagnosis | Ignored:
         rules = self.rules.text()
         system, tools = with_rules(SYSTEM, rules), tool_specs(self.toolbox, rules)
-        session = self._session_factory(self.settings, system, tools)
         previous = self.store.previous(incident)
-        return investigate(
-            session, self.toolbox, self.redact, incident, previous, self.settings.max_steps, rules
-        )
+        steps = self.settings.max_steps
+
+        def use(model: str) -> Diagnosis | Ignored:
+            session = self._session_factory(self.settings, system, tools, model)
+            found = investigate(
+                session, self.toolbox, self.redact, incident, previous, steps, rules
+            )
+            return replace(found, model=model) if isinstance(found, Diagnosis) else found
+
+        return self._ask(self.settings.model, use)
 
     def _investigate(self, incident: Incident) -> None:
         if not self.store.try_use_investigation(self.settings.max_investigations_per_day):
@@ -143,7 +188,7 @@ class Service:
                 log.info("incident %d ignored: %s", incident.id, diagnosis.rule)
                 self.store.set_ignored(incident.id, diagnosis.rule)
                 return
-            self.store.set_ready(incident.id, result_of(diagnosis, self.settings.model))
+            self.store.set_ready(incident.id, result_of(diagnosis))
             return
         attempts = self.store.retry_later(incident)
         log.warning("incident %d attempt %d failed: %s", incident.id, attempts, reason)
@@ -161,10 +206,10 @@ class Service:
             log.warning("heartbeat failed: %s", type(error).__name__)
 
 
-def result_of(diagnosis: Diagnosis, model: str) -> dict:
+def result_of(diagnosis: Diagnosis) -> dict:
     return {
         "report": diagnosis.report.model_dump(),
-        "model": model,
+        "model": diagnosis.model,
         "steps": diagnosis.steps,
         "input_tokens": diagnosis.input_tokens,
         "output_tokens": diagnosis.output_tokens,

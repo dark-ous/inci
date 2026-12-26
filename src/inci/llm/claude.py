@@ -17,7 +17,7 @@ class ClaudeSession:
         base_url: str | None = None,
     ):
         self._client = anthropic.Anthropic(
-            api_key=api_key or None, base_url=base_url, timeout=REQUEST_TIMEOUT
+            api_key=api_key or None, base_url=base_url, timeout=REQUEST_TIMEOUT, max_retries=1
         )
         self._messages: list = []
         self._request = {

@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -24,6 +25,8 @@ def api():
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            for name, value in server.headers.items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
 
@@ -31,7 +34,7 @@ def api():
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
-    server.requests, server.replies = [], []
+    server.requests, server.replies, server.headers = [], [], {}
     server.url = f"http://127.0.0.1:{server.server_port}"
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}).start()
     yield server
@@ -132,6 +135,28 @@ def test_gemini_tool_round_trip(api):
     ]  # fmt: skip
     assert second["input"][1]["signature"] == "c2ln"
     assert second["input"][3]["call_id"] == "c1"
+
+
+def test_gemini_does_not_wait_for_a_spent_quota(api):
+    """The SDK would sleep for as long as Retry-After says."""
+    api.headers = {"Retry-After": "10800"}
+    api.replies = [(429, {"error": {"code": "too_many_requests", "message": "20 per day"}})]
+    started = time.monotonic()
+    with pytest.raises(LLMError, match="quota"):
+        GeminiSession("key", "gemini-3.8-flash", "s", TOOLS, base_url=api.url).send("x")
+    assert time.monotonic() - started < 5 and len(api.requests) == 1
+
+
+def test_gemini_retries_once_when_overloaded(api, monkeypatch):
+    monkeypatch.setattr("inci.llm.gemini.RETRY_SECONDS", 0)
+    busy = (503, {"error": {"code": "service_unavailable", "message": "busy"}})
+    answer = {"type": "model_output", "content": [{"type": "text", "text": "done"}]}
+    api.replies = [busy, gemini_reply([answer], "completed"), busy, busy]
+    session = GeminiSession("key", "gemini-3.8-flash", "s", TOOLS, base_url=api.url)
+    assert session.send("x").text == "done"
+    with pytest.raises(LLMError, match="503"):
+        session.send("y")
+    assert len(api.requests) == 4
 
 
 def test_gemini_errors(api):

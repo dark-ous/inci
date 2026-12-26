@@ -60,7 +60,7 @@ def run_case(case: Case, settings) -> dict:
             result["problems"] = [f"{type(error).__name__}: {error}"]
         else:
             problems = grade(case, diagnosis.report)
-            result |= result_of(diagnosis, settings.model)
+            result |= result_of(diagnosis)
             result |= {"passed": not problems, "problems": problems}
     result["seconds"] = round(time.monotonic() - started, 1)
     return result
