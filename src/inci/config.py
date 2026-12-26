@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = Field(SecretStr(""), validation_alias="GEMINI_API_KEY")
     discord_webhook_url: SecretStr = Field(SecretStr(""), validation_alias="DISCORD_WEBHOOK_URL")
 
+    discord_bot_token: SecretStr = Field(SecretStr(""), validation_alias="DISCORD_BOT_TOKEN")
+
     log_files: str = Field("", validation_alias="INCI_LOG_FILES")
     source_dir: Path | None = Field(None, validation_alias="INCI_SOURCE_DIR")
     rules_dir: Path | None = Field(None, validation_alias="INCI_RULES_DIR")
@@ -131,6 +133,7 @@ class Settings(BaseSettings):
             self.anthropic_api_key,
             self.gemini_api_key,
             self.discord_webhook_url,
+            self.discord_bot_token,
             self.heartbeat_url,
         )
         return [s.get_secret_value() for s in fields if s.get_secret_value()]

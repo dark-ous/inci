@@ -10,9 +10,25 @@ from pathlib import Path
 
 from .detector import ErrorEvent
 
+_SELECT = (
+    "SELECT incidents.*, feedback.verdict, feedback.note "
+    "FROM incidents LEFT JOIN feedback ON feedback.incident_id = incidents.id "
+)
 MAX_UNREAD = 3000  # kinds of line kept while the AI reader is unavailable
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS alerts (
+    incident_id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    message TEXT NOT NULL,
+    sent_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feedback (
+    incident_id INTEGER PRIMARY KEY,
+    verdict TEXT NOT NULL,                  -- right or wrong
+    note TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL                    -- cli or discord; discord never replaces cli
+);
 CREATE TABLE IF NOT EXISTS positions (
     path TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL
 );
@@ -59,6 +75,8 @@ class Incident:
     attempts: int
     retry_at: float
     result: dict | None
+    verdict: str | None = None
+    note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -124,22 +142,22 @@ class Store:
 
     def next_in_state(self, state: str) -> Incident | None:
         row = self._db.execute(
-            "SELECT * FROM incidents WHERE state=? AND retry_at<=? ORDER BY id LIMIT 1",
+            _SELECT + "WHERE state=? AND retry_at<=? ORDER BY id LIMIT 1",
             (state, self._clock()),
         ).fetchone()
         return self._incident(row) if row else None
 
     def get(self, incident_id: int) -> Incident | None:
-        row = self._db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        row = self._db.execute(_SELECT + "WHERE id=?", (incident_id,)).fetchone()
         return self._incident(row) if row else None
 
     def recent(self, limit: int = 20) -> list[Incident]:
-        rows = self._db.execute("SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,))
+        rows = self._db.execute(_SELECT + "ORDER BY id DESC LIMIT ?", (limit,))
         return [self._incident(row) for row in rows]
 
     def previous(self, incident: Incident, limit: int = 3) -> list[Incident]:
         rows = self._db.execute(
-            "SELECT * FROM incidents WHERE fingerprint=? AND id<? AND result IS NOT NULL "
+            _SELECT + "WHERE fingerprint=? AND id<? AND result IS NOT NULL "
             "ORDER BY id DESC LIMIT ?",
             (incident.fingerprint, incident.id, limit),
         )
@@ -176,6 +194,45 @@ class Store:
             (self._clock() - quiet_seconds,),
         )
         return [row["signature"] for row in rows]
+
+    # Feedback
+
+    def save_alert(self, incident_id: int, channel: str, message: str) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO alerts VALUES (?,?,?,?)",
+            (incident_id, channel, message, self._clock()),
+        )
+
+    def recent_alerts(self, max_age: float, limit: int) -> list[tuple[int, str, str]]:
+        rows = self._db.execute(
+            "SELECT incident_id, channel, message FROM alerts WHERE sent_at>=? "
+            "ORDER BY incident_id DESC LIMIT ?",
+            (self._clock() - max_age, limit),
+        )
+        return [tuple(row) for row in rows]
+
+    def set_feedback(self, incident_id: int, verdict: str, note: str = "") -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO feedback VALUES (?,?,?,'cli')", (incident_id, verdict, note)
+        )
+
+    def set_reaction(self, incident_id: int, verdict: str | None) -> None:
+        """Follow the reactions, unless someone already answered with `inci feedback`."""
+        if verdict is None:
+            self._db.execute(
+                "DELETE FROM feedback WHERE incident_id=? AND origin='discord'", (incident_id,)
+            )
+            return
+        self._db.execute(
+            "INSERT INTO feedback VALUES (?,?,'','discord') ON CONFLICT(incident_id) "
+            "DO UPDATE SET verdict=excluded.verdict WHERE origin='discord'",
+            (incident_id, verdict),
+        )
+
+    def diagnoses(self) -> list[Incident]:
+        rows = self._db.execute(_SELECT + "WHERE result IS NOT NULL ORDER BY id")
+        found = [self._incident(row) for row in rows]
+        return [incident for incident in found if incident.result.get("report")]
 
     # Lines waiting for the AI reader
 

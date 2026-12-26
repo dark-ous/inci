@@ -91,20 +91,31 @@ def _squash(text: str) -> str:
     return " ".join(text.split())
 
 
+_VERDICTS = {
+    None: "That diagnosis may not apply now:",
+    "right": "A person confirmed this diagnosis. Check that it still applies:",
+    "wrong": "A person marked this diagnosis as wrong, so look for another cause:",
+}
+
+
 def _briefing(incident: Incident, previous: list[Incident]) -> str:
     parts = [
         f"Log: {incident.source}",
         f"Occurrences so far: {incident.count}",
         f"Error:\n<log>\n{incident.text}\n</log>",
     ]
-    for old in previous:
-        if report := (old.result or {}).get("report"):
-            parts.append(
-                "The same error happened before. That diagnosis may not apply now:\n"
-                f"<past_report>\n{report['root_cause']}\n"
-                f"Fix: {report['suggested_fix']}\n</past_report>"
-            )
-            break
+    diagnosed = [old for old in previous if (old.result or {}).get("report")]
+    # Newest first, but one that a person confirmed is worth more.
+    diagnosed.sort(key=lambda old: old.verdict != "right")
+    if diagnosed:
+        old, report = diagnosed[0], diagnosed[0].result["report"]
+        parts.append(
+            f"The same error happened before. {_VERDICTS[old.verdict]}\n"
+            f"<past_report>\n{report['root_cause']}\n"
+            f"Fix: {report['suggested_fix']}\n</past_report>"
+        )
+        if old.note:
+            parts.append(f"The person who reviewed it wrote: {old.note}")
     return "\n\n".join(parts)
 
 
