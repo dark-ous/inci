@@ -15,6 +15,13 @@ Restart=always
 RestartSec=10
 TimeoutStopSec=30
 
+# Needed for INCI_JOURNAL_UNITS only. The group can read the journal of every unit, so it is off
+# until you want it. Switch it on with "systemctl edit inci", because updates replace this file:
+#   [Service]
+#   SupplementaryGroups=systemd-journal
+# Never add PrivateUsers=yes: the group then shows up as nogroup, so access through it can neither
+# be checked nor relied on.
+
 # The whole filesystem is read-only except /var/lib/inci.
 ProtectSystem=strict
 ProtectHome=read-only

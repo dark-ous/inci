@@ -4,7 +4,7 @@ from dataclasses import replace
 import httpx2
 import pytest
 
-from inci.notify.discord import Notifier, NotifyError, discord_payload, render_text
+from inci.notify import Notifier, NotifyError, discord_payload, render_text
 from inci.redact import Redactor
 from inci.sources.detector import make_event
 from inci.store import Store
@@ -103,7 +103,7 @@ def test_an_unreachable_discord_is_not_permanent(make_settings):
 
     client = httpx2.Client(transport=httpx2.MockTransport(refuse))
     with pytest.raises(NotifyError) as error:
-        Notifier(make_settings(discord_webhook_url=URL), Redactor(), client).send_test()
+        Notifier(make_settings(discord_webhook_url=URL), Redactor(), client).channels[0].send_test()
     assert error.value.permanent is False
 
 

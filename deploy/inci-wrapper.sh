@@ -10,6 +10,11 @@ extra=()
 if [[ ${1:-} == pr ]]; then
     extra=(-p EnvironmentFile=-/etc/inci/github.env)
 fi
+# The same extra groups as the service, so that "inci check" sees what the service will see.
+groups=$(systemctl show --property=SupplementaryGroups --value inci.service 2>/dev/null || true)
+if [[ -n $groups ]]; then
+    extra+=(-p "SupplementaryGroups=$groups")
+fi
 exec systemd-run --quiet --pipe --wait --collect --uid=inci --gid=inci \
     -p EnvironmentFile=/etc/inci/inci.env "${extra[@]}" \
     -p StateDirectory=inci -p WorkingDirectory=/var/lib/inci \

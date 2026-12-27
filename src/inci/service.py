@@ -28,7 +28,7 @@ from .agent.investigate import investigate
 from .agent.scan import scan
 from .config import Settings
 from .llm import LLMError, Session, ToolResult, Turn, estimate_cost, start_session
-from .notify import Notifier, NotifyError, Reactions
+from .notify import Notifier, NotifyError, Reactions, Sent, digest
 from .pr import (
     DECLINE,
     FIX_SYSTEM,
@@ -42,7 +42,14 @@ from .pr import (
     worth_drafting,
 )
 from .redact import Redactor
-from .sources import ErrorEvent, LineReader, Watcher, container_watchers
+from .sources import (
+    ErrorEvent,
+    JournalWatcher,
+    LineReader,
+    ServiceWatcher,
+    Watcher,
+    container_watchers,
+)
 from .store import Incident, Store
 
 log = logging.getLogger(__name__)
@@ -50,7 +57,8 @@ T = TypeVar("T")
 
 MAX_ATTEMPTS = 3
 MAX_UPDATES = 5  # changes to sent alerts in one round, so that new ones never wait long
-MAX_DELIVERIES = 50  # attempts to reach Discord; with the growing pauses that is about a day
+MAX_DELIVERIES = 50  # attempts to reach a channel; with the growing pauses that is about a day
+DIGEST_RETRY_SECONDS = 600
 HEARTBEAT_SECONDS = 60
 STOP_SECONDS = 5  # how long a stop waits for an answer from a model
 REST_SECONDS = 600  # how long a model that failed is left alone, if there is a backup
@@ -103,8 +111,13 @@ class Service:
         self._next_scan = time.monotonic() + settings.scan_minutes * 60
         self.watcher = Watcher(settings.log_patterns, store, self._new_reader)
         self.containers = container_watchers(settings, store, self._new_reader)
-        self.toolbox = Toolbox(settings, self.watcher.paths, self.redact, self.containers)
-        self.notifier = notifier or Notifier(settings, self.redact)
+        units, services = settings.journal_unit_names, settings.service_names
+        self.journal = JournalWatcher(units, store, self._new_reader) if units else None
+        self.services = ServiceWatcher(services, store) if services else None
+        self.toolbox = Toolbox(
+            settings, self.watcher.paths, self.redact, self.containers, self.journal
+        )
+        self.notifier = notifier or Notifier(settings, self.redact, store=store)
         self.reactions = Reactions(settings, store)
         self._session_factory = session_factory
         self._connect = connect
@@ -113,11 +126,18 @@ class Service:
         self._crash: BaseException | None = None
         self._resting: dict[str, float] = {}
         self._last_heartbeat = float("-inf")
+        self._next_digest = float("-inf")
 
     def run(self) -> None:
         for name in (signal.SIGINT, signal.SIGTERM):
             signal.signal(name, self._on_signal)
-        log.info("watching %d log files with %s", len(self.watcher.paths()), self.settings.model)
+        log.info(
+            "watching %d log files, %d journals and %d services with %s",
+            len(self.watcher.paths()),
+            len(self.settings.journal_unit_names),
+            len(self.settings.service_names),
+            self.settings.model,
+        )
         # A daemon, so that a request which hangs cannot keep the process alive.
         worker = threading.Thread(target=self._work, name="inci-model", daemon=True)
         worker.start()
@@ -207,7 +227,8 @@ class Service:
             self.store.add_usage(kind, model, estimate_cost(model, *tokens), *tokens)
 
     def _watch(self) -> None:
-        watchers = [self.watcher, *self.containers]
+        systemd = [watcher for watcher in (self.journal, self.services) if watcher]
+        watchers = [self.watcher, *self.containers, *systemd]
         for watcher in watchers:
             self._record(watcher.poll())
         if self._buffer:
@@ -227,14 +248,16 @@ class Service:
             self._draft(incident)
 
     def _deliver(self) -> None:
-        # If Discord is down, one attempt in each round is enough to find out.
+        # If no channel works, one attempt in each round is enough to find out.
         if self._send_alerts():
             self._announce_pulls()
             self._update_alerts()
+            self._catch_up()
+            self._send_digest()
         self.reactions.poll()
 
     def _send_alerts(self) -> bool:
-        """Send what is ready. Returns False if Discord seems to be down."""
+        """Send what is ready. Returns False if no channel took it."""
         while incident := self.store.next_in_state("ready"):
             try:
                 sent = self.notifier.send(incident)
@@ -248,10 +271,49 @@ class Service:
             self.store.set_sent(incident.id)
             if self.settings.auto_pr and self.settings.can_draft and worth_drafting(incident):
                 self.store.queue_draft(incident.id)
-            if sent:
-                self.store.save_alert(incident.id, *sent)
-                self.store.set_shown(incident)
+            self._remember(incident, sent)
         return True
+
+    def _remember(self, incident: Incident, sent: Sent | None) -> None:
+        """Keep the place of an alert that can be updated and judged later."""
+        if sent:
+            self.store.save_alert(incident.id, *sent)
+            self.store.set_shown(incident)
+
+    def _catch_up(self) -> None:
+        """Try the channels again that missed something which others already have."""
+        for _ in range(MAX_UPDATES):
+            item = self.store.next_delivery()
+            if not item:
+                return
+            number = item.incident.id
+            try:
+                sent = self.notifier.resend(item)
+            except NotifyError as error:
+                if not self._give_up(error, self.store.retry_delivery(item)):
+                    log.warning("%s for incident %d: %s", item.kind, number, error)
+                    return
+                log.error("%s for incident %d, giving up: %s", item.kind, number, error)
+                self.store.settle_channel(item.kind, number, item.channel, "failed")
+                continue
+            self.store.settle_channel(item.kind, number, item.channel, "sent")
+            self._remember(item.incident, sent)
+
+    def _send_digest(self) -> None:
+        hours = self.settings.digest_hours
+        if not hours or time.monotonic() < self._next_digest:
+            return
+        period = self.store.due_digest(hours * 3600)
+        if not period:
+            return
+        try:
+            self.notifier.send_digest(*digest(self.store, period))
+        except NotifyError as error:
+            log.warning("digest not sent: %s", error)
+            if not error.permanent:
+                self._next_digest = time.monotonic() + DIGEST_RETRY_SECONDS
+                return
+        self.store.finish_digest(period)
 
     def _announce_pulls(self) -> None:
         while item := self.store.next_announcement():

@@ -1,4 +1,4 @@
-"""Where errors come from: log files and containers, read line by line."""
+"""Where errors come from: log files, containers and systemd."""
 
 from .containers import (
     Container,
@@ -10,6 +10,7 @@ from .containers import (
 )
 from .detector import Detector, ErrorEvent, LineReader, make_event, shape_of, strip_ansi
 from .files import Watcher
+from .journald import JournalError, JournalWatcher, ServiceWatcher, service_state
 
 __all__ = [
     "Container",
@@ -18,11 +19,15 @@ __all__ = [
     "Detector",
     "DockerApi",
     "ErrorEvent",
+    "JournalError",
+    "JournalWatcher",
     "KubernetesApi",
     "LineReader",
+    "ServiceWatcher",
     "Watcher",
     "container_watchers",
     "make_event",
+    "service_state",
     "shape_of",
     "strip_ansi",
 ]

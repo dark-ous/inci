@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from inci.llm import LLMError, ToolCall, Turn
-from inci.notify.discord import NotifyError
+from inci.notify import NotifyError
 from inci.service import MAX_DELIVERIES, MAX_UPDATES, Service
 from inci.sources.detector import make_event
 from inci.store import Store
@@ -593,6 +593,36 @@ def spend(world, model="", **tokens):
         return replace(answer(text, results), model=model, **tokens)
 
     world.model.send = send
+
+
+def test_systemd_is_watched_too(world, monkeypatch):
+    from inci.sources import journald
+
+    for name in ("POLL_SECONDS", "SETTLE_SECONDS"):
+        monkeypatch.setattr(journald, name, 0)
+    entries, result = [], "success"
+
+    def journalctl(*args, limit=0):
+        new = b"".join(entries)
+        entries.clear()
+        return new, False
+
+    def state(name):
+        active = "active" if result == "success" else "failed"
+        return journald.ServiceState(name, "loaded", active, active, result, 0, "3", "a")
+
+    monkeypatch.setattr(journald, "_journalctl", journalctl)
+    monkeypatch.setattr(journald, "service_state", state)
+    world.start(journal_units="shop.service", services="shop.service")
+    entries.append(b'{"__CURSOR":"c1","PRIORITY":"3","MESSAGE":"disk gone"}\n')
+    world.tick()
+    result = "exit-code"
+    world.tick()
+    assert [(incident.source, incident.signature) for incident in world.inbox.sent] == [
+        ("journal:shop.service", "ERROR disk gone"),
+        ("service:shop.service", "ERROR service shop.service failed: exit-code"),
+    ]
+    assert world.store.cursor("journal:shop.service") == "c1"
 
 
 def test_every_request_is_counted(world):

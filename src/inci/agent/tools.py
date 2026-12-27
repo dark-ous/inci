@@ -24,7 +24,15 @@ from pydantic import BaseModel, Field, ValidationError
 from ..config import Settings
 from ..llm import clean_schema
 from ..redact import Redactor
-from ..sources import Container, ContainerError, ContainerWatcher, KubernetesApi, strip_ansi
+from ..sources import (
+    Container,
+    ContainerError,
+    ContainerWatcher,
+    JournalError,
+    JournalWatcher,
+    KubernetesApi,
+    strip_ansi,
+)
 
 MAX_OUTPUT = 12_000
 MAX_SCAN = 5_000_000
@@ -218,16 +226,18 @@ class Toolbox:
         log_paths: Callable[[], list[str]],
         redact: Redactor,
         containers: Sequence[ContainerWatcher] = (),
+        journal: JournalWatcher | None = None,
     ):
         self._log_paths = log_paths
         self._containers = containers
+        self._journal = journal
         self._redact = redact
         self._source = settings.source_dir.resolve() if settings.source_dir else None
         self._services = settings.service_names
         tools = [
             Tool(
                 "list_logs",
-                "List the logs you may read: files and containers.",
+                "List the logs you may read: files, containers and systemd units.",
                 NoArgs,
                 self._list_logs,
             ),
@@ -240,7 +250,7 @@ class Toolbox:
             ),
             Tool(
                 "search_all_logs",
-                "Search every log you may read at once, files and containers. Use it to follow a "
+                "Search every log you may read at once, whatever its kind. Use it to follow a "
                 "trace or request id, or to see what else failed.",
                 SearchAllLogs,
                 self._search_all_logs,
@@ -314,7 +324,7 @@ class Toolbox:
                 f"{e['loc'][0] if e['loc'] else ''}: {e['msg']}" for e in error.errors()
             )
             output, failed = f"invalid arguments: {details}", True
-        except (ToolError, ContainerError, TypeError) as error:
+        except (ToolError, ContainerError, JournalError, TypeError) as error:
             output, failed = str(error), True
         except (OSError, subprocess.SubprocessError) as error:
             output, failed = f"could not read: {type(error).__name__}", True
@@ -338,6 +348,8 @@ class Toolbox:
             for watcher, container in self._find_containers():
                 if container.name == path:
                     return self._container_lines(watcher, container)
+        if path in self._journal_names():
+            return self._journal.lines(path)
         return self._file_lines(self._log(path))
 
     @staticmethod
@@ -352,12 +364,16 @@ class Toolbox:
             lines = strip_ansi(file.read(MAX_SCAN).decode("utf-8", "replace")).splitlines()
         return lines[1:] if size > MAX_SCAN else lines
 
+    def _journal_names(self) -> list[str]:
+        return self._journal.names() if self._journal else []
+
     def _list_logs(self) -> str:
         rows = []
         for path in self._log_paths():
             stat = os.stat(path)
             modified = datetime.fromtimestamp(stat.st_mtime).isoformat(" ", "seconds")
             rows.append(f"{path}  {stat.st_size} bytes  modified {modified}")
+        rows += [f"{name}  systemd journal" for name in self._journal_names()]
         rows += [f"{c.name}  {c.status}" for _, c in self._find_containers() if c.path]
         return "\n".join(rows)
 
@@ -381,6 +397,7 @@ class Toolbox:
         logs: list[tuple[str, Callable[[], list[str]]]] = [
             (path, partial(self._file_lines, path)) for path in self._log_paths()
         ]
+        logs += [(name, partial(self._journal.lines, name)) for name in self._journal_names()]
         notes, found = [], []
         for watcher in self._containers:
             try:
@@ -393,7 +410,7 @@ class Toolbox:
         for done, (name, read) in enumerate(logs, 1):
             try:
                 lines = read()
-            except (OSError, ContainerError) as error:
+            except (OSError, ContainerError, JournalError) as error:
                 notes.append(f"[could not read {name}: {type(error).__name__}]")
                 continue
             if matches := _matching(lines, text, regex):

@@ -26,7 +26,7 @@ from .notify import (
 from .pr import Declined, GitHub, GitHubError, printable, pull_text
 from .redact import Redactor
 from .service import Service, result_of
-from .sources import ContainerError, Detector
+from .sources import ContainerError, Detector, JournalError, service_state
 from .store import Store
 
 
@@ -68,7 +68,8 @@ def check(settings: Settings, live: bool) -> int:
     store = Store(":memory:")
     service = Service(settings, store)
     paths = service.watcher.paths()
-    if not paths and (settings.log_patterns or not service.containers):
+    others = service.containers or service.journal or service.services
+    if not paths and (settings.log_patterns or not others):
         show("FAIL", "INCI_LOG_FILES matches no files this user can see")
     for watcher in service.containers:
         try:
@@ -82,6 +83,35 @@ def check(settings: Settings, live: bool) -> int:
             show("warn", f"no matching {watcher.api.label} containers are running")
         for problem in watcher.api.excess_access():
             show("warn", problem)
+    for name in service.journal.names() if service.journal else []:
+        try:
+            entry = service.journal.newest(name)
+        except JournalError as error:
+            advice = (
+                "; see the journal part of docs/DEPLOY.md" if "permission" in str(error) else ""
+            )
+            show("FAIL", f"cannot read {name}: {error}{advice}")
+            continue
+        if entry:
+            show("ok", f"can read {name}")
+        else:
+            show(
+                "warn",
+                f"{name} has no entries; check the unit's name, and that this user is in the "
+                "systemd-journal group",
+            )
+    for name in service.services.names() if service.services else []:
+        try:
+            state = service_state(name)
+        except JournalError as error:
+            show("FAIL", f"cannot check service {name}: {error}")
+            continue
+        if state.load == "not-found":
+            show("warn", f"there is no service {name}")
+        elif state.problem:
+            show("warn", state.problem.removeprefix("ERROR "))
+        else:
+            show("ok", f"can check service {name}: {state}")
     if settings.reading == "agent":
         show(
             "warn",
@@ -129,19 +159,23 @@ def check(settings: Settings, live: bool) -> int:
     writable = os.access(folder, os.W_OK)
     show("ok" if writable else "FAIL", f"state folder {folder}")
 
-    webhook = bool(settings.discord_webhook_url.get_secret_value())
-    if not webhook:
-        show("warn", "DISCORD_WEBHOOK_URL is not set; alerts go to the terminal")
+    channels = Notifier(settings, Redactor(settings.secrets)).channels
+    if channels:
+        show("ok", f"alerts go to {', '.join(channel.name for channel in channels)}")
+        if settings.digest_hours:
+            show("ok", f"a digest is sent every {settings.digest_hours:g} hours")
+    else:
+        show("warn", "no alert channel is set, e.g. DISCORD_WEBHOOK_URL; alerts go to the terminal")
     if live and not failed:
         try:
             start_session(settings, "Reply with OK.", []).send("Reply with OK.")
             show("ok", "the model answered")
         except LLMError as error:
             show("FAIL", str(error))
-        if webhook:
+        for channel in channels:
             try:
-                sent = Notifier(settings, Redactor(settings.secrets)).send_test()
-                show("ok", "test message sent to Discord")
+                sent = channel.send_test()
+                show("ok", f"test message sent to {channel.name}")
                 reactions = Reactions(settings, store)
                 if reactions.enabled and sent:
                     if reactions.read(sent.channel, sent.message) is None:
@@ -267,7 +301,9 @@ def main() -> None:
     commands.add_parser("run", help="watch the logs and send alerts")
     check_parser = commands.add_parser("check", help="check settings and permissions")
     check_parser.add_argument(
-        "--live", action="store_true", help="also call the model once and post a Discord test"
+        "--live",
+        action="store_true",
+        help="also call the model once and send a test to each channel",
     )
     latest_parser = commands.add_parser("investigate", help="diagnose the newest error in a log")
     latest_parser.add_argument("log")
@@ -304,9 +340,12 @@ def main() -> None:
         redact = Redactor(settings.secrets)
         print(stats(Store(settings.db_path), redact) if exists else "No diagnoses yet.")
         return
-    if not (settings.log_patterns or settings.docker_patterns or settings.k8s_patterns):
+    logs = settings.log_patterns or settings.journal_unit_names or settings.service_names
+    if not (logs or settings.docker_patterns or settings.k8s_patterns):
         print(
-            "Set INCI_LOG_FILES or a container setting first, then run: inci check", file=sys.stderr
+            "Set INCI_LOG_FILES, INCI_JOURNAL_UNITS or a container setting first, "
+            "then run: inci check",
+            file=sys.stderr,
         )
         raise SystemExit(2)
     Service(settings, Store(settings.db_path)).run()

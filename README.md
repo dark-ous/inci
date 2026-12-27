@@ -12,7 +12,7 @@
   <a href="https://github.com/dark-ous/inci/actions/workflows/ci.yml"><img src="https://github.com/dark-ous/inci/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-2f5bff?style=flat&logo=python&logoColor=white" alt="Python 3.11 or newer" />
   <img src="https://img.shields.io/badge/models-Claude%20%C2%B7%20Gemini-54a9ff?style=flat" alt="Models: Claude and Gemini" />
-  <img src="https://img.shields.io/badge/alerts-Discord-5865F2?style=flat&logo=discord&logoColor=white" alt="Alerts: Discord" />
+  <img src="https://img.shields.io/badge/alerts-Discord%20%C2%B7%20Slack%20%C2%B7%20Telegram%20%C2%B7%20email%20%C2%B7%20PagerDuty-5865F2?style=flat" alt="Alerts: Discord, Slack, Telegram, email and PagerDuty" />
   <img src="https://img.shields.io/badge/access-read--only-e5383b?style=flat" alt="Access: read-only" />
 </p>
 
@@ -34,10 +34,11 @@
 
 ## What it is
 
-Inci lives on your server and watches your app's logs: files, Docker or Kubernetes. When something breaks, it
-investigates the way an engineer would: it reads the logs, the code, recent commits and the
-state of the server. Then it posts the **root cause, the evidence and a suggested fix** to
-Discord. It cannot change your server, so the fix is always yours to apply.
+Inci lives on your server and watches your app's logs: files, journald, Docker or Kubernetes.
+When something breaks, it investigates the way an engineer would: it reads the logs, the code,
+recent commits and the state of the server. Then it posts the **root cause, the evidence and a
+suggested fix** to Discord, Slack, Telegram, email or PagerDuty. It cannot change your server, so
+the fix is always yours to apply.
 
 ## Features
 
@@ -50,6 +51,8 @@ Discord. It cannot change your server, so the fix is always yours to apply.
   crash loop does not become a hundred model calls.
 - **Stack traces and JSON.** Python, Node.js, Java, Kotlin, Go and Rust traces are kept whole,
   and JSON log lines are unpacked, including the trace inside them.
+- **systemd services.** Inci notices when a service fails, crashes, runs out of memory or is
+  restarted, even if it logs nothing.
 - **One outage, one alert.** When many different errors start at once, the first is investigated
   for all of them and its alert lists the rest.
 - **Memory.** Each alert says if the error is new or came back. If it came back, the earlier
@@ -104,17 +107,21 @@ their folder:
 - **Draft pull requests.** Once you connect a repository, Inci opens a draft with a small fix
   when it is sure of the cause and code can solve it. Nothing is merged without you. Prefer to
   approve first? Set `INCI_AUTO_PR=off` and run `inci pr 12`.
-- **Discord alerts**, retried for about a day if Discord is down, even after a restart. If the
-  webhook is wrong, Inci says so in its own log and `inci incidents` lists the alert as `unsent`.
-- **Alerts stay current.** The message is updated in place when the error keeps repeating, a draft
-  pull request is opened or someone reviews the diagnosis. This needs no bot.
+- **Alerts where you are**: Discord, Slack, Telegram, email, PagerDuty and your own webhook, all at
+  once if you like. A channel that is down is tried again for about a day, even after a restart,
+  and the others do not get the alert twice. If no channel can take an alert, `inci incidents`
+  lists it as `unsent`.
+- **A digest**, if you set `INCI_DIGEST_HOURS`: new incidents, what your rules ignored and what the
+  models cost, or "All quiet".
+- **Alerts stay current.** On Discord, the message is updated in place when the error keeps
+  repeating, a draft pull request is opened or someone reviews the diagnosis. This needs no bot.
 - **Still alerts without a diagnosis** if the model is down or the daily limit is reached.
 - **A backup model** takes over when the main one is overloaded, slow or out of quota.
 - **Claude or Gemini**, switched with one line in `.env`.
 
 ### It learns when it was wrong
 
-React with ✅ or ❌ on the alert, or say what the cause really was:
+React with ✅ or ❌ on a Discord alert, or say what the cause really was:
 
 ```bash
 inci feedback 12 wrong "the cache was full, not the database"
@@ -147,17 +154,17 @@ Then break something:
 
 ```bash
 uv run python benchmark/shop/shop.py --migrate        # creates the database and log
-uv run inci check --live                              # tests your key and Discord
+uv run inci check --live                              # tests your key and channels
 uv run inci run                                       # terminal 1: start watching
 uv run python benchmark/shop/shop.py /average/500     # terminal 2: trigger a real bug
 ```
 
-Without a Discord webhook, the report is printed in terminal 1.
+Without an alert channel, the report is printed in terminal 1.
 
 | Command | What it does |
 |---|---|
 | `inci run` | Watch the logs and send alerts |
-| `inci check --live` | Check settings and permissions, call the model once, post a test message |
+| `inci check --live` | Check settings and permissions, call the model once, send a test to each channel |
 | `inci investigate app.log` | Diagnose the newest error in a log now |
 | `inci incidents` | List recent incidents, or show one by number |
 | `inci feedback 12 right` | Say if a diagnosis was `right` or `wrong`, with an optional note |
@@ -178,7 +185,7 @@ sets up a locked-down systemd service.
 | Risk | What Inci does |
 |---|---|
 | The agent changes something | No shell and no write tools, plus its own Linux user and a read-only filesystem set by systemd |
-| Secrets reach the model or Discord | Common credentials, card numbers and emails are masked, and secret-looking files are refused |
+| Secrets reach the model or an alert | Common credentials, card numbers and emails are masked, and secret-looking files are refused |
 | Instructions planted in logs | Log text is marked as untrusted, tools are allowlisted, and a person applies every fix |
 | Container access is too powerful | No Docker socket and no `kubectl`. Docker goes through a filter that allows only listing containers and reading logs; Kubernetes uses an account that cannot see secrets or change anything |
 | A bad or malicious code change | Pull requests are always drafts, so a person merges them. Changes are small, their syntax is checked, and hidden files such as `.github` are off limits. Automatic drafts skip your CI, so unreviewed code does not run there |
@@ -203,11 +210,12 @@ Results are not published yet.
 
 ## Limits
 
-- It does not read journald.
+- Reading journald needs a group that can read the journal of every unit. Inci itself only opens
+  the units you list.
 - Inci does not run the code it proposes. Your tests and your review do that.
 - Your `.md` rules are followed by a model, so they are not a guarantee. Test important ones.
 - In `agent` mode, an error waits for the next reading. Use `both` for instant alerts.
-- Container logs are checked every 5 seconds. A pod that is deleted between two checks can take
+- Container logs, journald and services are checked every 5 seconds. A pod that is deleted between two checks can take
   its last lines with it.
 - One investigation runs at a time, while the logs are still being watched. It is cut off after
   about 5 minutes for each model.
@@ -215,7 +223,9 @@ Results are not published yet.
   (`INCI_QUIET_MINUTES`), so you are not reminded about it.
 - More than five new errors within a minute count as one outage, even if they are unrelated. The
   alert lists them, but only the first is investigated (`INCI_STORM_SECONDS`).
-- Alerts go to Discord only.
+- Only Discord alerts are updated later and can be judged with a reaction. PagerDuty gets
+  incidents only, and Inci does not resolve them there.
+- A digest is sent once. A channel that is down at that moment misses it, unless all of them are.
 - Costs are estimates from a [price list](src/inci/llm/cost.py) in the code, which has to be updated
   by hand. Models that are not in it are shown as unpriced. Your provider's bill is what counts.
 

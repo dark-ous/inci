@@ -8,10 +8,9 @@ from inci.config import Settings
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for name in list(os.environ):
-        if name.startswith("INCI_") or name in (
+        if name.startswith(("INCI_", "DISCORD_", "SLACK_", "TELEGRAM_", "PAGERDUTY_")) or name in (
             "ANTHROPIC_API_KEY",
             "GEMINI_API_KEY",
-            "DISCORD_WEBHOOK_URL",
         ):
             monkeypatch.delenv(name)
 

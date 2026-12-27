@@ -185,6 +185,15 @@ def _parse(line: str) -> _Record | None:
     return _Record(failed, stack, lines + stack.splitlines())
 
 
+def with_severity(line: str, tag: str) -> str:
+    """Start the line with a tag such as ERROR, unless its own words already say that it failed."""
+    if not tag or not line.strip():
+        return line
+    record = _parse(line)
+    failed = record.failed if record else _START.search(line)
+    return line if failed else f"{tag} {line}"
+
+
 def _signature(lines: list[str]) -> str:
     """The most identifying line: the final exception if there is one, else the first line."""
     if any(_TRACEBACK in line for line in lines):
@@ -313,7 +322,8 @@ class Detector:
     def pending(self) -> bool:
         return bool(self._lines)
 
-    def feed(self, line: str) -> ErrorEvent | None:
+    def feed(self, line: str, tag: str = "") -> ErrorEvent | None:
+        """`tag` is how bad the line is according to its log, e.g. ERROR, or empty."""
         line = strip_ansi(line)
         record = _parse(line)
         if self._lines and not record and self._continues(line):
@@ -323,12 +333,13 @@ class Detector:
                 self._lines.append(line)
             return None
         event = self.flush()
-        if record:
+        if record and (record.failed or not tag):
             if record.failed:
                 self._lines = [line]
                 self._trace = "json" if record.stack else ""
             return event
         kind = _kind(line)
+        line = with_severity(line, tag)  # not before, or it would split up a stack trace
         failed = bool(_START.search(line))
         if failed or kind == "exception":
             self._lines, self._trace, self._unsure = [line], kind, not failed
@@ -395,11 +406,11 @@ class LineReader:
     def pending(self) -> bool:
         return bool(self._detector and self._detector.pending)
 
-    def feed(self, line: str) -> ErrorEvent | None:
+    def feed(self, line: str, tag: str = "") -> ErrorEvent | None:
         line = strip_ansi(line)
         if self._on_line:
-            self._on_line(self._source, self._identity, line)
-        return self._detector.feed(line) if self._detector else None
+            self._on_line(self._source, self._identity, with_severity(line, tag))
+        return self._detector.feed(line, tag) if self._detector else None
 
     def flush(self) -> ErrorEvent | None:
         return self._detector.flush() if self._detector else None

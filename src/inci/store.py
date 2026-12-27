@@ -73,6 +73,22 @@ CREATE TABLE IF NOT EXISTS positions (
     -- For a container: how many lines were read at the newest time, and that time.
     path TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cursors (        -- where the journal was left, or a service's last state
+    name TEXT PRIMARY KEY, cursor TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deliveries (     -- what each channel has, when there are several
+    kind TEXT NOT NULL,                     -- alert or pull
+    incident_id INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    state TEXT NOT NULL,                    -- sent, waiting (to be tried again) or failed
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (kind, incident_id, channel)
+);
+CREATE TABLE IF NOT EXISTS digest (         -- the last one: when, and the totals at that time
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    sent_at REAL NOT NULL, cost REAL NOT NULL, unpriced INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY,
     fingerprint TEXT NOT NULL,
@@ -166,6 +182,28 @@ class Announcement:
 
 
 @dataclass(frozen=True)
+class Delivery:
+    """Something that one channel did not get, although another one did."""
+
+    kind: str  # alert or pull
+    incident: Incident
+    channel: str
+    attempts: int
+
+
+@dataclass(frozen=True)
+class Period:
+    """The time that one digest covers, and what the models cost in it."""
+
+    since: float
+    until: float
+    cost: float
+    unpriced: int  # requests that are missing from the cost
+    total_cost: float
+    total_unpriced: int
+
+
+@dataclass(frozen=True)
 class OutdatedAlert:
     """A Discord message that no longer shows the current state of its incident."""
 
@@ -254,6 +292,15 @@ class Store:
     @_locked
     def forget_position(self, path: str) -> None:
         self._db.execute("DELETE FROM positions WHERE path=?", (path,))
+
+    @_locked
+    def cursor(self, name: str) -> str:
+        row = self._db.execute("SELECT cursor FROM cursors WHERE name=?", (name,)).fetchone()
+        return row["cursor"] if row else ""
+
+    @_locked
+    def save_cursor(self, name: str, cursor: str) -> None:
+        self._db.execute("INSERT OR REPLACE INTO cursors VALUES (?,?)", (name, cursor))
 
     # Incidents
 
@@ -417,6 +464,97 @@ class Store:
             (self._clock() - quiet_seconds,),
         )
         return [row["signature"] for row in rows]
+
+    # Channels
+
+    @_locked
+    def settled_channels(self, kind: str, incident_id: int) -> dict[str, str]:
+        """Channels that must not be tried again, as {name: sent or failed}."""
+        rows = self._db.execute(
+            "SELECT channel, state FROM deliveries "
+            "WHERE kind=? AND incident_id=? AND state<>'waiting'",
+            (kind, incident_id),
+        )
+        return {row["channel"]: row["state"] for row in rows}
+
+    @_locked
+    def settle_channel(self, kind: str, incident_id: int, channel: str, state: str) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO deliveries (kind, incident_id, channel, state) "
+            "VALUES (?,?,?,?)",
+            (kind, incident_id, channel, state),
+        )
+
+    @_locked
+    def queue_delivery(self, kind: str, incident_id: int, channel: str) -> None:
+        """Try this channel again later, because the others already have it."""
+        self._db.execute(
+            "INSERT OR REPLACE INTO deliveries VALUES (?,?,?,'waiting',1,?)",
+            (kind, incident_id, channel, self._clock() + _delay(1)),
+        )
+
+    @_locked
+    def next_delivery(self) -> Delivery | None:
+        row = self._db.execute(
+            "SELECT kind, incident_id, channel, attempts FROM deliveries "
+            "WHERE state='waiting' AND retry_at<=? ORDER BY retry_at LIMIT 1",
+            (self._clock(),),
+        ).fetchone()
+        if not row:
+            return None
+        incident = self.get(row["incident_id"])
+        return Delivery(row["kind"], incident, row["channel"], row["attempts"])
+
+    @_locked
+    def retry_delivery(self, item: Delivery) -> int:
+        """Try again after a while. Returns the number of failures so far."""
+        attempts = item.attempts + 1
+        self._db.execute(
+            "UPDATE deliveries SET attempts=?, retry_at=? "
+            "WHERE kind=? AND incident_id=? AND channel=?",
+            (
+                attempts,
+                self._clock() + _delay(attempts),
+                item.kind,
+                item.incident.id,
+                item.channel,
+            ),
+        )
+        return attempts
+
+    # Digest
+
+    @_locked
+    def due_digest(self, seconds: float) -> Period | None:
+        """What the next digest covers, or None if it is too early. The first call starts it."""
+        now = self._clock()
+        cost, unpriced = self._db.execute(
+            "SELECT COALESCE(SUM(cost), 0), COALESCE(SUM(unpriced), 0) FROM model_usage"
+        ).fetchone()
+        last = self._db.execute("SELECT * FROM digest").fetchone()
+        if last is None:
+            self.finish_digest(Period(now, now, 0, 0, cost, unpriced))
+            return None
+        if now - last["sent_at"] < seconds:
+            return None
+        spent = (cost - last["cost"], unpriced - last["unpriced"])
+        return Period(last["sent_at"], now, *spent, cost, unpriced)
+
+    @_locked
+    def finish_digest(self, period: Period) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO digest VALUES (1,?,?,?)",
+            (period.until, period.total_cost, period.total_unpriced),
+        )
+
+    @_locked
+    def started_between(self, since: float, until: float) -> list[Incident]:
+        """Incidents that opened in this time, the most frequent first."""
+        rows = self._db.execute(
+            _SELECT + "WHERE first_seen>=? AND first_seen<? ORDER BY count DESC, id",
+            (since, until),
+        )
+        return [self._incident(row) for row in rows]
 
     # Feedback
 
