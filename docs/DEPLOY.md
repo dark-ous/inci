@@ -8,7 +8,7 @@ The service opens no ports; it only makes outgoing HTTPS requests, and SMTP if y
 
 ```bash
 sudo apt update && sudo apt install -y git acl python3-venv
-git clone https://github.com/YOUR-NAME/inci.git && cd inci
+git clone https://github.com/dark-ous/inci.git && cd inci
 sudo deploy/install.sh
 ```
 
@@ -102,7 +102,7 @@ Your own program gets a JSON document whose `event` is `incident`, `pull_request
 `test`. With a secret, check the header before you trust it:
 
 ```python
-expected = "sha256=" + hmac.new(secret, request_body, hashlib.sha256).hexdigest()
+expected = "sha256=" + hmac.new(secret.encode(), request_body, hashlib.sha256).hexdigest()
 valid = hmac.compare_digest(expected, headers["X-Inci-Signature-256"])
 ```
 
@@ -249,8 +249,9 @@ reads that file.
 ## Know when the server itself is down
 
 Inci cannot report its own server dying. Create a free check at a service such as
-[healthchecks.io](https://healthchecks.io) and set `INCI_HEARTBEAT_URL`. Allow at least 15
-minutes of grace, because the ping waits while an investigation is running.
+[healthchecks.io](https://healthchecks.io) and set `INCI_HEARTBEAT_URL`. Inci
+pings it every minute, also during an investigation. Allow about 5 minutes of grace, because a
+ping can be late while an alert channel is slow to answer.
 
 ## Uninstall
 

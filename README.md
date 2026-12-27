@@ -46,7 +46,9 @@ the fix is always yours to apply.
 
 <p align="center"><img src="docs/media/investigate.png" alt="Four sources Inci reads: logs, source code, commits and server health" width="760" /></p>
 
-- **Logs, source code, commits and server health**, through a small set of read-only tools.
+- **Logs, source code, commits and server health**, through a small set of read-only tools. It can
+  follow a trace id through every log, see which commits changed a file, and check open ports,
+  containers and services.
 - **One incident, one investigation.** Plain code joins stack traces and groups repeats, so a
   crash loop does not become a hundred model calls.
 - **Stack traces and JSON.** Python, Node.js, Java, Kotlin, Go and Rust traces are kept whole,
@@ -186,7 +188,8 @@ sets up a locked-down systemd service.
 
 <p align="center"><img src="docs/media/how-it-works.png" alt="Logs from files, Docker and Kubernetes go to the rules or the optional AI reader. Repeats become one incident, the agent investigates with read-only tools, its quotes are checked, and the report goes to Discord" width="1000" /></p>
 
-<sub>To edit the diagram, open [how-it-works.excalidraw](docs/media/how-it-works.excalidraw) at [excalidraw.com](https://excalidraw.com).</sub>
+<sub>Not drawn: journald and systemd services are watched too, and Discord is only one of the
+[alert channels](docs/DEPLOY.md#alert-channels). To edit the diagram, open [how-it-works.excalidraw](docs/media/how-it-works.excalidraw) at [excalidraw.com](https://excalidraw.com).</sub>
 
 ## Safety and your data
 
@@ -224,8 +227,8 @@ Results are not published yet.
 - Inci does not run the code it proposes. Your tests and your review do that.
 - Your `.md` rules are followed by a model, so they are not a guarantee. Test important ones.
 - In `agent` mode, an error waits for the next reading. Use `both` for instant alerts.
-- Container logs, journald and services are checked every 5 seconds. A pod that is deleted between two checks can take
-  its last lines with it.
+- Container logs, journald and services are checked every 5 seconds. A pod that is deleted between
+  two checks can take its last lines with it.
 - One investigation runs at a time, while the logs are still being watched. It is cut off after
   about 5 minutes for each model.
 - An error that keeps repeating stays one incident until it has been quiet for an hour
@@ -248,6 +251,15 @@ Results are not published yet.
 uv run pytest
 uv run ruff check . && uv run ruff format .
 ```
+
+| In `src/inci/` | What is there |
+|---|---|
+| `sources/` | Reading files, containers, journald and services, and finding errors in them |
+| `agent/` | The investigation, its read-only tools, the AI reader and your rules |
+| `llm/` | Claude, Gemini and the price list |
+| `notify/` | One file for each alert channel, the digest and feedback |
+| `pr/` | Proposing a fix and opening the draft on GitHub |
+| `web/` | The page behind `inci ui` |
 
 ## License
 
