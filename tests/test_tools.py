@@ -1,3 +1,4 @@
+import socket
 import subprocess
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 from inci.agent import tools
 from inci.agent.tools import MAX_OUTPUT, Toolbox
 from inci.redact import Redactor
+from inci.sources import Container, ContainerError
 
 
 @pytest.fixture
@@ -182,3 +184,142 @@ def test_a_runaway_regular_expression_is_stopped(box, tmp_path, monkeypatch):
     args = {"path": str(tmp_path / "app.log"), "text": "(a+)+$", "regex": True}
     output, failed = box.run("search_log", args)
     assert failed and "too slow" in output
+
+
+@pytest.fixture
+def repo(app, make_settings):
+    def git(*args):
+        identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "-C", app, *identity, *args], check=True, capture_output=True)
+
+    git("init")
+    for number in range(12):
+        (app / "main.py").write_text(f"PORT = {number}\n")
+        git("add", "main.py")
+        git("commit", "-m", f"port {number}")
+    (app / "gone.py").write_text("x")
+    git("add", "-f", "gone.py", ".env")
+    git("commit", "-m", "add gone and env")
+    git("rm", "gone.py")
+    git("commit", "-m", "remove gone")
+    return Toolbox(make_settings(source_dir=app), lambda: [], Redactor())
+
+
+def test_file_history(repo):
+    output, failed = repo.run("file_history", {"path": "./main.py"})
+    assert not failed
+    assert [row.split(" port ")[1] for row in output.splitlines()] == [
+        str(number) for number in range(11, 1, -1)
+    ]
+    assert "remove gone" in repo.run("file_history", {"path": "gone.py"})[0]
+    assert "no commits" in repo.run("file_history", {"path": "never.py"})[0]
+    assert "no commits" in repo.run("file_history", {"path": "*.py"})[0]
+
+
+@pytest.mark.parametrize(
+    "path", ["", ".", "..", "../outside.txt", "/etc/passwd", ".env", "secrets.yml", ".git/x", "\0"]
+)
+def test_file_history_refuses_unsafe_paths(repo, path):
+    assert repo.run("file_history", {"path": path})[1]
+
+
+def test_file_history_needs_a_repository(box):
+    assert "file_history" not in box.tools
+
+
+class Pods:
+    """A container watcher with fixed logs."""
+
+    api = None
+
+    def __init__(self, logs=None):
+        self.logs = logs
+
+    def containers(self):
+        if self.logs is None:
+            raise ContainerError("cannot reach Docker")
+        return [Container(name, name, "x", (), "running") for name in self.logs]
+
+    def lines(self, container):
+        return self.logs[container.name]
+
+
+def test_search_all_logs(tmp_path, make_settings):
+    first, second, empty = (tmp_path / f"{name}.log" for name in "abc")
+    first.write_text("trace=ab12 start\nother\n\x1b[31mtrace=ab12\x1b[0m password=hunter22\n")
+    second.write_text("nothing here\n")
+    paths = [str(first), str(second), str(empty)]  # the last one does not exist
+    pods = [Pods({"docker:web": ["GET / AB12"]}), Pods()]
+    box = Toolbox(make_settings(), lambda: paths, Redactor(), pods)
+    output, failed = box.run("search_all_logs", {"text": "ab12"})
+    assert not failed and output.splitlines() == [
+        "[cannot reach Docker]",
+        f"[could not read {empty}: FileNotFoundError]",
+        "3 matching lines in 2 logs",
+        f"== {first}: 2 matching, newest last",
+        "trace=ab12 start",
+        "trace=ab12 password=[REDACTED]",
+        "== docker:web: 1 matching, newest last",
+        "GET / AB12",
+    ]
+    assert "3 matching" in box.run("search_all_logs", {"text": r"ab\d+", "regex": True})[0]
+    assert "0 matching" in box.run("search_all_logs", {"text": r"ab\d+"})[0]
+    assert box.run("search_all_logs", {"text": "(oops", "regex": True})[1]
+
+
+def test_search_all_logs_is_bounded(tmp_path, make_settings, monkeypatch):
+    paths = [tmp_path / f"{number:03}.log" for number in range(100)]
+    for path in paths:
+        path.write_text(("needle " + "x" * 1000 + "\n") * 50)
+    box = Toolbox(make_settings(), lambda: [str(path) for path in paths], Redactor())
+    output, _ = box.run("search_all_logs", {"text": "needle"})
+    assert len(output) <= MAX_OUTPUT and "5000 matching lines in 100 logs" in output
+    assert output.startswith("[201 rows, only ")
+    monkeypatch.setattr(tools, "SEARCH_SECONDS", -1)
+    assert "only 1 of 100 logs searched" in box.run("search_all_logs", {"text": "needle"})[0]
+
+
+TCP = """\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1538 00000000:0000 0A 00000000:00000003 00:00000000 00000000   989 0 1 1 0 100 0
+   1: 0100007F:C001 0100007F:1538 01 00000000:00000000 00:00000000 00000000  1000 0 1 1 0 20 4
+   2: 0100007F:C002 0100007F:0050 08 00000000:00000000 00:00000000 00000000  1000 0 1 1 0 20 4
+"""
+TCP6 = """\
+  sl  local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode
+   0: 00000000000000000000000001000000:0050 00000000000000000000000000000000:0000 0A \
+00000000:00000000 00:00000000 00000000     0 0 1 1 0 100 0
+"""
+
+
+@pytest.fixture
+def network(tmp_path, box, monkeypatch):
+    monkeypatch.setattr(tools, "PROC_NET", tmp_path)
+    monkeypatch.setattr(tools.sys, "byteorder", "little")
+    (tmp_path / "tcp").write_text(TCP)
+    (tmp_path / "tcp6").write_text(TCP6)
+    return box
+
+
+def test_network_status(network, tmp_path):
+    assert network.run("network_status", {})[0].splitlines() == [
+        "other connections: 1 ESTABLISHED, 1 CLOSE_WAIT",
+        "listening:",
+        "[::1]:80  user id 0",
+        "127.0.0.1:5432  user id 989  3 connections waiting to be accepted",
+    ]
+    output, _ = network.run("network_status", {"port": 5432})
+    assert "port 5432: 1 ESTABLISHED" in output and "127.0.0.1:5432" in output
+    assert "[::1]" not in output
+    assert "nothing on this server listens" in network.run("network_status", {"port": 6379})[0]
+    assert network.run("network_status", {"port": 70000})[1]
+    (tmp_path / "tcp6").unlink()
+    assert not network.run("network_status", {})[1]
+    (tmp_path / "tcp").unlink()
+    assert network.run("network_status", {})[1]
+
+
+def test_network_status_sees_a_real_port(box):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        assert f"127.0.0.1:{port} " in box.run("network_status", {"port": port})[0]

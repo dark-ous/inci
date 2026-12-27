@@ -17,10 +17,15 @@ if TYPE_CHECKING:  # sources imports this module, so a real import would be circ
 
 _SELECT = (
     "SELECT incidents.*, feedback.verdict, feedback.note, "
-    "pulls.url AS pull, drafts.outcome AS draft "
+    "pulls.url AS pull, drafts.outcome AS draft, storms.lead, "
+    "(SELECT COUNT(*) FROM incidents AS old "
+    "WHERE old.fingerprint = incidents.fingerprint AND old.id < incidents.id) AS earlier, "
+    "(SELECT MAX(last_seen) FROM incidents AS old "
+    "WHERE old.fingerprint = incidents.fingerprint AND old.id < incidents.id) AS last_before "
     "FROM incidents LEFT JOIN feedback ON feedback.incident_id = incidents.id "
     "LEFT JOIN pulls ON pulls.incident_id = incidents.id "
     "LEFT JOIN drafts ON drafts.incident_id = incidents.id "
+    "LEFT JOIN storms ON storms.incident_id = incidents.id "
 )
 MAX_UNREAD = 3000  # kinds of line kept while the AI reader is unavailable
 
@@ -41,6 +46,11 @@ CREATE TABLE IF NOT EXISTS announcements (  -- pull requests Discord has not hea
     attempts INTEGER NOT NULL DEFAULT 0,
     retry_at REAL NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS storms (         -- incidents reported together with another one
+    incident_id INTEGER PRIMARY KEY,
+    lead INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS storms_lead ON storms (lead);
 CREATE TABLE IF NOT EXISTS feedback (
     incident_id INTEGER PRIMARY KEY,
     verdict TEXT NOT NULL,                  -- right or wrong
@@ -60,7 +70,8 @@ CREATE TABLE IF NOT EXISTS incidents (
     count INTEGER NOT NULL DEFAULT 1,
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL,
-    state TEXT NOT NULL DEFAULT 'new',      -- new -> ready -> sent or unsent, or new -> ignored
+    -- new -> ready -> sent or unsent, or new -> ignored, or new -> grouped (see storms)
+    state TEXT NOT NULL DEFAULT 'new',
     attempts INTEGER NOT NULL DEFAULT 0,    -- failures in the current state
     retry_at REAL NOT NULL DEFAULT 0,
     result TEXT                             -- JSON: report, or the reason there is none
@@ -98,6 +109,15 @@ class Incident:
     note: str | None = None
     pull: str | None = None  # URL of the drafted pull request
     draft: str | None = None  # why an automatic draft was not opened
+    earlier: int = 0  # incidents with the same error before this one
+    last_before: float | None = None  # when the newest of those was last seen
+    lead: int | None = None  # the incident this one is reported with, during an outage
+    grouped: tuple[str, ...] = ()  # the errors that are reported with this one
+
+    @property
+    def is_regression(self) -> bool:
+        """The error was quiet for long enough to be over, and came back."""
+        return self.earlier > 0
 
 
 @dataclass(frozen=True)
@@ -205,6 +225,51 @@ class Store:
         return cursor.lastrowid, True
 
     @_locked
+    def join_storm(self, incident_id: int, seconds: float, threshold: int) -> int | None:
+        """During an outage, let one incident speak for all the new errors.
+
+        If more than `threshold` incidents opened in the last `seconds`, those that still wait
+        for an investigation are put behind the oldest one, and its id is returned. If that alert
+        is already out, this incident becomes the next one: it is not investigated, but sent after
+        `seconds` with everything that joined it by then. So no error goes unreported.
+        """
+        now = self._clock()
+        rows = self._db.execute(
+            "SELECT id, state, lead FROM incidents LEFT JOIN storms ON incident_id=id "
+            "WHERE first_seen>=? ORDER BY id",
+            (now - seconds,),
+        ).fetchall()
+        if len(rows) <= threshold:
+            return None
+        leads = {row["lead"] for row in rows if row["lead"]}
+        leads |= {row["id"] for row in rows if not row["lead"] and row["id"] != incident_id}
+        lead = next((n for n in sorted(leads) if self._state(n) in ("new", "ready")), None)
+        with self._transaction():
+            if lead is None:
+                reason = f"many new errors at once, and incident #{min(leads)} was reported first"
+                self._db.execute(
+                    "UPDATE incidents SET state='ready', result=?, retry_at=? WHERE id=?",
+                    (json.dumps({"reason": reason}), now + seconds, incident_id),
+                )
+                return None
+            waiting = [row["id"] for row in rows if row["state"] == "new" and row["id"] != lead]
+            self._group(waiting, lead)
+        return lead
+
+    def _state(self, incident_id: int) -> str:
+        row = self._db.execute("SELECT state FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        return row["state"] if row else ""
+
+    def _group(self, incident_ids: list[int], lead: int) -> None:
+        result = json.dumps({"reason": f"many new errors at once; see incident #{lead}"})
+        for number in incident_ids:
+            self._db.execute("UPDATE storms SET lead=? WHERE lead=?", (lead, number))
+            self._db.execute("INSERT OR REPLACE INTO storms VALUES (?,?)", (number, lead))
+            self._db.execute(
+                "UPDATE incidents SET state='grouped', result=? WHERE id=?", (result, number)
+            )
+
+    @_locked
     def next_in_state(self, state: str) -> Incident | None:
         row = self._db.execute(
             _SELECT + "WHERE state=? AND retry_at<=? ORDER BY id LIMIT 1",
@@ -232,6 +297,21 @@ class Store:
         return [self._incident(row) for row in rows]
 
     @_locked
+    def others(self, incident: Incident, seconds: float, limit: int = 10) -> list[Incident]:
+        """Different errors from around the same time, newest first."""
+        rows = self._db.execute(
+            _SELECT + "WHERE fingerprint<>? AND last_seen>=? AND first_seen<=? "
+            "ORDER BY id DESC LIMIT ?",
+            (
+                incident.fingerprint,
+                incident.first_seen - seconds,
+                incident.last_seen + seconds,
+                limit,
+            ),
+        )
+        return [self._incident(row) for row in rows]
+
+    @_locked
     def set_ready(self, incident_id: int, result: dict) -> None:
         self._db.execute(
             "UPDATE incidents SET state='ready', result=?, attempts=0, retry_at=0 WHERE id=?",
@@ -240,10 +320,23 @@ class Store:
 
     @_locked
     def set_ignored(self, incident_id: int, rule: str) -> None:
-        self._db.execute(
-            "UPDATE incidents SET state='ignored', result=? WHERE id=?",
-            (json.dumps({"reason": f"ignored because of your rule: {rule}"}), incident_id),
-        )
+        with self._transaction():
+            self._db.execute(
+                "UPDATE incidents SET state='ignored', result=? WHERE id=?",
+                (json.dumps({"reason": f"ignored because of your rule: {rule}"}), incident_id),
+            )
+            # The rule is about this error only, so the next one speaks for the rest.
+            rows = self._db.execute(
+                "SELECT id FROM storms JOIN incidents ON id=incident_id "
+                "WHERE lead=? AND state='grouped' ORDER BY id",
+                (incident_id,),
+            )
+            if members := [row["id"] for row in rows]:
+                self._db.execute("DELETE FROM storms WHERE incident_id=?", (members[0],))
+                self._db.execute(
+                    "UPDATE incidents SET state='new', result=NULL WHERE id=?", (members[0],)
+                )
+                self._group(members[1:], members[0])
 
     @_locked
     def set_sent(self, incident_id: int) -> None:
@@ -430,8 +523,13 @@ class Store:
         )
         return cursor.rowcount == 1
 
-    @staticmethod
-    def _incident(row: sqlite3.Row) -> Incident:
+    def _incident(self, row: sqlite3.Row) -> Incident:
         values = dict(row)
         values["result"] = json.loads(values["result"]) if values["result"] else None
+        rows = self._db.execute(
+            "SELECT id, signature FROM storms JOIN incidents ON id=incident_id "
+            "WHERE lead=? ORDER BY id",
+            (values["id"],),
+        )
+        values["grouped"] = tuple(f"#{member['id']} {member['signature']}" for member in rows)
         return Incident(**values)

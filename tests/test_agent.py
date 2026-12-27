@@ -1,6 +1,6 @@
 import pytest
 
-from inci.agent.investigate import SUBMIT, investigate, tool_specs
+from inci.agent.investigate import SUBMIT, SYSTEM, _briefing, investigate, tool_specs
 from inci.agent.tools import Toolbox
 from inci.llm import LLMError, ToolCall, Turn
 from inci.redact import Redactor
@@ -120,3 +120,29 @@ def test_gives_up_when_it_takes_too_long(run, monkeypatch):
     monkeypatch.setattr("inci.agent.investigate.MAX_SECONDS", -1)
     with pytest.raises(LLMError, match="seconds"):
         run(Script([report()]))
+
+
+def test_the_briefing_says_if_the_error_is_new(run):
+    from dataclasses import replace
+
+    text = _briefing(run.incident, [])
+    assert "FIRST SEEN" in text and "REGRESSION" not in text and "Other errors" not in text
+    text = _briefing(replace(run.incident, earlier=2, last_before=1_700_000_000.0), [])
+    assert "REGRESSION" in text and "2023-11-14 22:13:20 UTC" in text and "FIRST SEEN" not in text
+
+
+def test_other_errors_are_context_and_can_be_quoted(run):
+    from dataclasses import replace
+
+    other = replace(run.incident, id=9, signature="pool is closed password=hunter22")
+    quote = [{"source": "app.log", "quote": "cache is gone"}]
+    script = Script([report(evidence=quote)])
+    incident = replace(run.incident, grouped=("#9 " + other.signature, "#10 cache is gone"))
+    diagnosis = investigate(script, run.toolbox, Redactor(), incident, [], 5, others=[other])
+    prompt = script.sent[0][0]
+    assert "2 other new errors" in prompt and prompt.count("pool is closed") == 1
+    assert "hunter22" not in prompt and len(diagnosis.report.evidence) == 1
+
+
+def test_the_model_is_told_to_doubt_itself():
+    assert "prove yourself wrong" in SYSTEM

@@ -451,3 +451,52 @@ def test_lines_that_arrive_during_a_scan_are_kept(world):
     world.tick(1)
     left = {line.last: line.count for line in world.store.unread()}
     assert left == {"INFO order 3": 2, "INFO new": 1}
+
+
+WORDS = "alpha bravo charlie delta echo foxtrot golf hotel india juliet".split()
+BURST = "\n".join(f"ERROR {word} is down" for word in WORDS) + "\nINFO end"
+
+
+def test_an_outage_is_one_investigation_and_one_alert(world):
+    world.start().log(BURST)
+    (incident,) = world.inbox.sent
+    assert incident.result["report"] and len(world.model.used) == 1
+    assert len(incident.grouped) == 9 and "juliet is down" in incident.grouped[-1]
+    world.log(BURST)
+    assert len(world.inbox.sent) == 1 and len(world.store.recent()) == 10
+
+
+def test_the_rest_of_an_outage_follows_in_one_alert(world):
+    world.start().log(BURST)
+    for word in ("kilo", "lima", "mike"):
+        world.log(f"ERROR {word} is down\nINFO end")
+    assert len(world.inbox.sent) == 1
+    world.clock.now += 61
+    world.tick()
+    _, second = world.inbox.sent
+    assert len(second.grouped) == 2 and len(world.model.used) == 1
+    world.log("ERROR november is down")  # the outage is over, so this is looked at again
+    assert len(world.inbox.sent) == 3 and len(world.model.used) == 2
+
+
+@pytest.mark.parametrize("settings", [{"storm_seconds": 0}, {"storm_threshold": 10}])
+def test_storm_protection_can_be_changed(world, settings):
+    world.start(**settings).log(BURST)
+    world.tick(10)
+    assert len(world.inbox.sent) == 10
+
+
+def test_the_model_hears_about_other_errors(world):
+    prompts, answer = [], world.model.send
+
+    def send(text="", results=None):
+        prompts.extend([text] if text else [])
+        return answer(text, results)
+
+    world.model.send = send
+    world.start().log("ERROR first")
+    world.log("ERROR second")
+    assert "ERROR first" in prompts[-1] and "FIRST SEEN" in prompts[-1]
+    world.clock.now += 7200
+    world.log("ERROR first")
+    assert "REGRESSION" in prompts[-1] and "ERROR second" not in prompts[-1]

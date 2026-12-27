@@ -110,3 +110,85 @@ def test_announcements_wait_and_finish(store, clock):
     assert store.next_announcement().attempts == 1
     store.finish_announcement(incident_id)
     assert store.next_announcement() is None and store.has_pull(EVENT.fingerprint)
+
+
+def error(name):
+    return make_event("app.log", [f"ERROR {name}"])
+
+
+def open_all(store, names, seconds=60, threshold=3):
+    ids = []
+    for name in names:
+        ids.append(store.record(error(name), 3600)[0])
+        store.join_storm(ids[-1], seconds, threshold)
+    return ids
+
+
+def test_knows_an_error_that_came_back(store, clock):
+    first = store.get(store.record(EVENT, 60)[0])
+    assert (first.is_regression, first.earlier, first.last_before) == (False, 0, None)
+    store.record(error("other"), 60)
+    clock.now += 100
+    second = store.get(store.record(EVENT, 60)[0])
+    assert (second.is_regression, second.earlier) == (True, 1)
+    assert second.last_before == clock.now - 100
+    assert not store.get(first.id).is_regression
+
+
+def test_other_errors_from_the_same_time(store, clock):
+    store.record(error("old"), 60)
+    clock.now += 1000
+    near, _ = store.record(error("near"), 60)
+    incident = store.get(store.record(EVENT, 60)[0])
+    assert [other.id for other in store.others(incident, 60)] == [near]
+
+
+def test_a_storm_gets_one_lead(store):
+    ids = open_all(store, "abcde")
+    assert [store.get(n).state for n in ids] == ["new"] + ["grouped"] * 4
+    lead = store.get(ids[0])
+    assert lead.lead is None and lead.grouped == tuple(
+        f"#{n} ERROR {name}" for n, name in zip(ids[1:], "bcde", strict=True)
+    )
+    assert store.get(ids[1]).lead == ids[0]
+    assert f"#{ids[0]}" in store.get(ids[1]).result["reason"]
+
+
+def test_a_few_or_slow_errors_are_not_a_storm(store, clock):
+    assert {store.get(n).state for n in open_all(store, "abc")} == {"new"}
+    clock.now += 61
+    for name in "defgh":
+        clock.now += 30
+        open_all(store, name)
+    assert {incident.state for incident in store.recent()} == {"new"}
+
+
+def test_a_slow_lead_still_collects_errors(store, clock):
+    lead = open_all(store, "abcde")[0]
+    clock.now += 50
+    open_all(store, "fghi")
+    clock.now += 50  # the lead itself opened too long ago to count
+    late = open_all(store, "j")[0]
+    assert store.get(late).lead == lead
+
+
+def test_errors_after_the_alert_are_summed_up_later(store, clock):
+    first = open_all(store, "abcd")[0]
+    store.set_ready(first, {"report": {}})
+    store.set_sent(first)
+    second, *rest = open_all(store, "efg")
+    follow_up = store.get(second)
+    assert follow_up.state == "ready" and f"#{first}" in follow_up.result["reason"]
+    assert len(follow_up.grouped) == 2 and {store.get(n).lead for n in rest} == {second}
+    assert store.next_in_state("ready") is None and store.next_in_state("new") is None
+    clock.now += 61
+    assert store.next_in_state("ready").id == second
+
+
+def test_an_ignored_lead_passes_the_role_on(store):
+    ids = open_all(store, "abcde")
+    store.set_ignored(ids[0], "never report a")
+    lead = store.next_in_state("new")
+    assert lead.id == ids[1] and lead.result is None and lead.lead is None
+    assert len(lead.grouped) == 3 and store.get(ids[0]).grouped == ()
+    assert store.get(ids[4]).lead == ids[1]

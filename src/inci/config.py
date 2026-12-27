@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     )
     max_steps: int = Field(12, ge=2, le=50, validation_alias="INCI_MAX_STEPS")
     quiet_minutes: int = Field(60, ge=1, validation_alias="INCI_QUIET_MINUTES")
+    storm_seconds: float = Field(60, ge=0, validation_alias="INCI_STORM_SECONDS")
+    storm_threshold: int = Field(5, ge=1, validation_alias="INCI_STORM_THRESHOLD")
 
     db_path: Path = Field(Path("inci.db"), validation_alias="INCI_DB_PATH")
     poll_seconds: float = Field(2, gt=0, validation_alias="INCI_POLL_SECONDS")

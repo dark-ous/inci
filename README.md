@@ -48,7 +48,12 @@ Discord. It cannot change your server, so the fix is always yours to apply.
 - **Logs, source code, commits and server health**, through a small set of read-only tools.
 - **One incident, one investigation.** Plain code joins stack traces and groups repeats, so a
   crash loop does not become a hundred model calls.
-- **Memory.** When an error returns, the earlier diagnosis is there as a starting point.
+- **Stack traces and JSON.** Python, Node.js, Java, Kotlin, Go and Rust traces are kept whole,
+  and JSON log lines are unpacked, including the trace inside them.
+- **One outage, one alert.** When many different errors start at once, the first is investigated
+  for all of them and its alert lists the rest.
+- **Memory.** Each alert says if the error is new or came back. If it came back, the earlier
+  diagnosis is there as a starting point.
 
 ### It reads logs the way you choose
 
@@ -205,6 +210,8 @@ Results are not published yet.
   about 5 minutes for each model.
 - An error that keeps repeating stays one incident until it has been quiet for an hour
   (`INCI_QUIET_MINUTES`), so you are not reminded about it.
+- More than five new errors within a minute count as one outage, even if they are unrelated. The
+  alert lists them, but only the first is investigated (`INCI_STORM_SECONDS`).
 - Alerts go to Discord only.
 
 ## Development

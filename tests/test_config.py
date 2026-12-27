@@ -30,3 +30,11 @@ def test_rejects_relative_logs_and_plain_http(make_settings):
 
 def test_keys_do_not_appear_in_repr(make_settings):
     assert "topsecret" not in repr(make_settings(anthropic_api_key="topsecret"))
+
+
+def test_storm_settings(make_settings):
+    settings = Settings(_env_file=TEMPLATE)
+    assert (settings.storm_seconds, settings.storm_threshold) == (60, 5)
+    for bad in ({"storm_seconds": -1}, {"storm_threshold": 0}):
+        with pytest.raises(ValidationError):
+            make_settings(**bad)

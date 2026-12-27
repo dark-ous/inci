@@ -258,8 +258,13 @@ class Service:
     def _record(self, events: list[ErrorEvent]) -> None:
         for event in events:
             incident_id, is_new = self.store.record(event, self.settings.quiet_minutes * 60)
-            if is_new:
-                log.info("incident %d opened in %s", incident_id, event.source)
+            if not is_new:
+                continue
+            log.info("incident %d opened in %s", incident_id, event.source)
+            if seconds := self.settings.storm_seconds:
+                lead = self.store.join_storm(incident_id, seconds, self.settings.storm_threshold)
+                if lead:
+                    log.info("incident %d is reported with incident %d", incident_id, lead)
 
     def _scan(self) -> None:
         """Let the model read the new lines. On failure they wait for the next scan."""
@@ -289,12 +294,13 @@ class Service:
         rules = self.rules.text()
         system, tools = with_rules(SYSTEM, rules), tool_specs(self.toolbox, rules)
         previous = self.store.previous(incident)
+        others = self.store.others(incident, self.settings.quiet_minutes * 60)
         steps = self.settings.max_steps
 
         def use(model: str) -> Diagnosis | Ignored:
             session = self._session(system, tools, model)
             found = investigate(
-                session, self.toolbox, self.redact, incident, previous, steps, rules
+                session, self.toolbox, self.redact, incident, previous, steps, rules, others
             )
             return replace(found, model=model) if isinstance(found, Diagnosis) else found
 

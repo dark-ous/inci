@@ -130,7 +130,7 @@ def test_stats(store):
 def test_opens_a_database_from_an_older_version(tmp_path):
     path = tmp_path / "old.db"
     old = Store(path)
-    old._db.executescript("DROP TABLE feedback; DROP TABLE alerts;")
+    old._db.executescript("DROP TABLE feedback; DROP TABLE alerts; DROP TABLE storms;")
     diagnosed_id, _ = old.record(make_event("app.log", ["ERROR boom"]), 60)
     old.close()
     assert Store(path).get(diagnosed_id).verdict is None

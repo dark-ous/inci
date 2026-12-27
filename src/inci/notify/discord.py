@@ -9,6 +9,7 @@ from ..config import Settings
 from ..redact import Redactor
 from ..store import Incident
 
+MAX_GROUPED = 6
 _COLORS = {"high": 0xD83A34, "medium": 0xE08A1E, "low": 0x7A7F87}
 
 
@@ -31,6 +32,14 @@ def _plain(text: str) -> str:
 
 def _code(text: str, limit: int) -> str:
     return "```\n" + _clip(text.replace("```", "'''"), limit - 8) + "\n```"
+
+
+def _status(incident: Incident) -> str:
+    if not incident.is_regression:
+        return "FIRST SEEN"
+    before = datetime.fromtimestamp(incident.last_before, UTC).strftime("%Y-%m-%d %H:%M UTC")
+    times = "once" if incident.earlier == 1 else f"{incident.earlier} times"
+    return f"REGRESSION: happened {times} before, last on {before}"
 
 
 def discord_payload(incident: Incident, hint: str = "") -> dict:
@@ -57,6 +66,15 @@ def discord_payload(incident: Incident, hint: str = "") -> dict:
         description = f"Not diagnosed: {result.get('reason', 'unknown reason')}"
         color = _COLORS["low"]
         field("Error", _code(incident.text[-900:], 1024))
+    if incident.grouped:
+        shown = [_clip(item, 100) for item in incident.grouped[:MAX_GROUPED]]
+        if more := len(incident.grouped) - len(shown):
+            shown.append(f"and {more} more; see inci incidents")
+        name = f"Started at the same time ({len(incident.grouped)})"
+        field(name, _code("\n".join(shown), 700))
+    if incident.lead:
+        field("Reported with", f"#{incident.lead}", True)
+    field("Status", _status(incident), True)
     field("Seen", f"{incident.count}×", True)
     return {
         "username": "Inci",
@@ -118,6 +136,7 @@ class Notifier:
             signature=self._redact(incident.signature),
             text=self._redact(incident.text),
             result=self._clean(incident.result),
+            grouped=tuple(self._redact(item) for item in incident.grouped),
         )
         if self._url:
             return self._post(discord_payload(incident, self._hint(incident)))

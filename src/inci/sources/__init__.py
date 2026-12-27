@@ -8,7 +8,7 @@ from .containers import (
     KubernetesApi,
     container_watchers,
 )
-from .detector import Detector, ErrorEvent, LineReader, make_event, shape_of
+from .detector import Detector, ErrorEvent, LineReader, make_event, shape_of, strip_ansi
 from .files import Watcher
 
 __all__ = [
@@ -24,4 +24,5 @@ __all__ = [
     "container_watchers",
     "make_event",
     "shape_of",
+    "strip_ansi",
 ]

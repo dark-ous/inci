@@ -4,6 +4,7 @@ Paths are checked against the configured logs and source directory after resolvi
 symlinks. This is a second layer: the OS user Inci runs as must also be read-only.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -11,9 +12,11 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from pydantic import BaseModel, Field, ValidationError
@@ -21,7 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 from ..config import Settings
 from ..llm import clean_schema
 from ..redact import Redactor
-from ..sources import Container, ContainerError, ContainerWatcher, KubernetesApi
+from ..sources import Container, ContainerError, ContainerWatcher, KubernetesApi, strip_ansi
 
 MAX_OUTPUT = 12_000
 MAX_SCAN = 5_000_000
@@ -29,6 +32,13 @@ MAX_SOURCE_FILE = 1_000_000
 MAX_MATCHES = 60
 SEARCH_SECONDS = 20  # for one search of the source
 REGEX_SECONDS = 5  # for one batch of lines
+MAX_LOG_MATCHES = 40  # shared by all logs, when all of them are searched
+PROC_NET = Path("/proc/net")
+_LISTEN = "0A"
+_TCP_STATES = {
+    "01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1", "05": "FIN_WAIT2",
+    "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT", "09": "LAST_ACK", "0B": "CLOSING",
+}  # fmt: skip
 SENSITIVE = re.compile(
     r"^\.|secret|credential|password|\.(pem|key|p12|pfx|jks|db|sqlite3?|env)$|^id_(rsa|ed25519|ecdsa)",
     re.I,
@@ -98,7 +108,15 @@ def _glob(pattern: str) -> re.Pattern[str]:
     return re.compile(_GLOB_PART.sub(convert, pattern))
 
 
-def _fit(rows: list[str], total: int, kind: str) -> str:
+def _socket_address(text: str) -> tuple[str, int]:
+    """Decode an address from /proc/net/tcp: 32-bit words in the CPU's byte order, then a port."""
+    address, port = text.split(":")
+    words = [int(address[n : n + 8], 16) for n in range(0, len(address), 8)]
+    ip = ipaddress.ip_address(b"".join(word.to_bytes(4, sys.byteorder) for word in words))
+    return f"[{ip}]" if ip.version == 6 else str(ip), int(port, 16)
+
+
+def _fit(rows: list[str], total: int, kind: str, advice: str = "directory or glob") -> str:
     """As many rows as one answer can hold. Says so first if that is not all of them."""
     shown, size = [], 200  # room for the note
     for row in rows:
@@ -107,7 +125,7 @@ def _fit(rows: list[str], total: int, kind: str) -> str:
             break
         shown.append(row)
     if len(shown) < total:
-        note = f"[{total} {kind}, only {len(shown)} shown; narrow it with directory or glob]"
+        note = f"[{total} {kind}, only {len(shown)} shown; narrow it with {advice}]"
         shown.insert(0, note)
     return "\n".join(shown)
 
@@ -145,6 +163,15 @@ class SearchLog(BaseModel):
     regex: bool = Field(False, description=_REGEX)
 
 
+class SearchAllLogs(BaseModel):
+    text: str = Field(min_length=2, description="Text to find, ignoring case, e.g. a trace id")
+    regex: bool = Field(False, description=_REGEX)
+
+
+class NetworkStatus(BaseModel):
+    port: int = Field(0, ge=0, le=65535, description="Only this port. 0: every listening port")
+
+
 class ListSource(BaseModel):
     directory: str = Field("", description="Only this folder, relative to the source directory")
     glob: str = Field(
@@ -164,6 +191,10 @@ class ReadSource(BaseModel):
     path: str = Field(description="Path relative to the source directory")
     start_line: int = Field(1, ge=1, description="First line to return")
     lines: int = Field(120, ge=1, le=250, description="How many lines to return, 1 to 250")
+
+
+class FileHistory(BaseModel):
+    path: str = Field(min_length=1, description="A file, relative to the source directory")
 
 
 class ShowCommit(BaseModel):
@@ -202,10 +233,24 @@ class Toolbox:
                 self._search_log,
             ),
             Tool(
+                "search_all_logs",
+                "Search every log you may read at once, files and containers. Use it to follow a "
+                "trace or request id, or to see what else failed.",
+                SearchAllLogs,
+                self._search_all_logs,
+            ),
+            Tool(
                 "system_status",
                 "Current CPU load, memory and disk usage of the server.",
                 NoArgs,
                 self._system_status,
+            ),
+            Tool(
+                "network_status",
+                "Which TCP ports this server listens on, and how many connections are in each "
+                "state. Ports inside a container are not visible unless it shares the network.",
+                NetworkStatus,
+                self._network_status,
             ),
         ]
         if self._source:
@@ -222,6 +267,12 @@ class Toolbox:
             if (self._source / ".git").exists():
                 tools += [
                     Tool("recent_commits", "List the last 15 commits.", NoArgs, self._commits),
+                    Tool(
+                        "file_history",
+                        "List the last 10 commits that changed one source file.",
+                        FileHistory,
+                        self._file_history,
+                    ),
                     Tool("show_commit", "Show one commit's diff.", ShowCommit, self._show_commit),
                 ]
         if containers:
@@ -280,11 +331,19 @@ class Toolbox:
         if path.startswith(("docker:", "k8s:")):
             for watcher, container in self._find_containers():
                 if container.name == path:
-                    return watcher.lines(container)
-        with open(self._log(path), "rb") as file:
+                    return self._container_lines(watcher, container)
+        return self._file_lines(self._log(path))
+
+    @staticmethod
+    def _container_lines(watcher: ContainerWatcher, container: Container) -> list[str]:
+        return [strip_ansi(line) for line in watcher.lines(container)]
+
+    @staticmethod
+    def _file_lines(path: str) -> list[str]:
+        with open(path, "rb") as file:
             size = file.seek(0, os.SEEK_END)
             file.seek(max(0, size - MAX_SCAN))
-            lines = file.read(MAX_SCAN).decode("utf-8", "replace").splitlines()
+            lines = strip_ansi(file.read(MAX_SCAN).decode("utf-8", "replace")).splitlines()
         return lines[1:] if size > MAX_SCAN else lines
 
     def _list_logs(self) -> str:
@@ -311,6 +370,38 @@ class Toolbox:
         matches = _matching(lines, text, regex)
         shown = "\n".join(lines[index][:500] for index in matches[-40:])
         return f"{len(matches)} matching lines, newest last:\n{shown}"
+
+    def _search_all_logs(self, text: str, regex: bool) -> str:
+        logs: list[tuple[str, Callable[[], list[str]]]] = [
+            (path, partial(self._file_lines, path)) for path in self._log_paths()
+        ]
+        notes, found = [], []
+        for watcher in self._containers:
+            try:
+                running = [c for c in watcher.containers() if c.path]
+            except ContainerError as error:  # the files can still be searched
+                notes.append(f"[{error}]")
+                continue
+            logs += [(c.name, partial(self._container_lines, watcher, c)) for c in running]
+        deadline = time.monotonic() + SEARCH_SECONDS
+        for done, (name, read) in enumerate(logs, 1):
+            try:
+                lines = read()
+            except (OSError, ContainerError) as error:
+                notes.append(f"[could not read {name}: {type(error).__name__}]")
+                continue
+            if matches := _matching(lines, text, regex):
+                newest = [lines[index].strip()[:250] for index in matches[-MAX_LOG_MATCHES:]]
+                found.append((name, len(matches), newest))
+            if done < len(logs) and time.monotonic() > deadline:
+                notes.append(f"[out of time: only {done} of {len(logs)} logs searched]")
+                break
+        each = max(1, MAX_LOG_MATCHES // max(1, len(found)))
+        rows = [f"{sum(total for _, total, _ in found)} matching lines in {len(found)} logs"]
+        for name, total, newest in found:
+            rows += [f"== {name}: {total} matching, newest last", *newest[-each:]]
+        rows = [*notes[:20], *rows]
+        return _fit(rows, len(rows), "rows", "a longer text, or search_log on one log")
 
     # Source
 
@@ -410,6 +501,14 @@ class Toolbox:
     def _commits(self) -> str:
         return self._git("log", "-15", "--date=iso", "--format=%h %ad %s")
 
+    def _file_history(self, path: str) -> str:
+        file = self._source_path(path)  # may be gone by now, which its history explains
+        if file.is_dir():
+            raise ToolError("that is a directory; choose one file")
+        name = f":(literal){file.relative_to(self._source)}"
+        history = self._git("log", "-n", "10", "--date=iso", "--format=%h %ad %s", "--", name)
+        return history or "no commits have changed this file; check the path with list_source"
+
     def _show_commit(self, commit: str) -> str:
         return self._git(
             "show", "--no-ext-diff", "--no-textconv", "--stat", "--patch",
@@ -430,6 +529,41 @@ class Toolbox:
                 f"disk {folder}: {usage.used / usage.total:.0%} used, {usage.free} bytes free"
             )
         return "\n".join(rows)
+
+    def _network_status(self, port: int) -> str:
+        """Read from the kernel's tables. Nothing is connected to, so no service notices."""
+        listening, states, tables = set(), Counter(), 0
+        for name in ("tcp", "tcp6"):
+            try:
+                file = open(PROC_NET / name, encoding="ascii", errors="replace")
+            except FileNotFoundError:  # IPv6 can be switched off
+                continue
+            tables += 1
+            with file:
+                next(file, None)  # the column names
+                for line in file:
+                    _, local, remote, state, queues, _, _, user, *_ = line.split()
+                    address, local_port = _socket_address(local)
+                    if port and port not in (local_port, _socket_address(remote)[1]):
+                        continue
+                    if state == _LISTEN:
+                        waiting = int(queues.split(":")[1], 16)
+                        listening.add((local_port, address, int(user), waiting))
+                    else:
+                        states[_TCP_STATES.get(state, "OTHER")] += 1
+        if not tables:
+            raise ToolError("this server does not show its network state")
+        rows = [
+            f"{address}:{number}  user id {user}"
+            + (f"  {waiting} connections waiting to be accepted" if waiting else "")
+            for number, address, user, waiting in sorted(listening)
+        ]
+        if not rows:
+            rows = [f"nothing on this server listens on TCP port {port}" if port else "none"]
+        counts = ", ".join(f"{count} {state}" for state, count in states.most_common())
+        where = f" to or from port {port}" if port else ""
+        rows = [f"other connections{where}: {counts or 'none'}", "listening:", *rows]
+        return _fit(rows, len(rows), "rows", "port")
 
     def _container_status(self) -> str:
         rows = [f"{c.name}  {c.status}" for _, c in self._find_containers()]
