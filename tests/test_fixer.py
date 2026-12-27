@@ -1,5 +1,7 @@
 import base64
 import json
+import os
+import shutil
 
 import httpx2
 import pytest
@@ -7,6 +9,7 @@ import pytest
 from inci import cli
 from inci.agent.tools import Toolbox
 from inci.llm import LLMError, ToolCall, Turn
+from inci.pr import fixer
 from inci.pr.fixer import Declined, Edit, Fix, check_fix, printable, propose, pull_text
 from inci.pr.github import GitHub, GitHubError
 from inci.redact import Redactor
@@ -101,6 +104,8 @@ def test_can_add_a_file(github):
         (".github/workflows/ci.yml", "", "x"),
         ("a/.env", "", "x"),
         ("secrets.yml", "", "x"),
+        ("prod.tfvars", "", "x"),
+        ("kubeconfig", "", "x"),
         ("missing.py", "a", "b"),
         ("shop.py", "", "x"),
         ("shop.py", "not there", "x"),
@@ -114,6 +119,97 @@ def test_can_add_a_file(github):
 def test_refuses_bad_edits(github, edit):
     with pytest.raises(ValueError):
         check_fix(fix(edit), github, "app")
+
+
+@pytest.mark.parametrize(
+    "name,good,bad",
+    [
+        ("a.json", '{"a": 1}\n', '{"a": 1,}\n'),
+        ("a.toml", "a = 1\n", "a = \n"),
+        ("a.py", "a = 1\n", "a = (\n"),
+    ],
+)
+def test_checks_the_syntax(make_settings, name, good, bad):
+    target = FakeGitHub({name: ("old\n" if name == "a.py" else good, "100644")})
+    github = target.connect(make_settings)
+    assert check_fix(fix((f"new-{name}", "", good)), github).after
+    with pytest.raises(ValueError, match=f"new-{name} would not be valid"):
+        check_fix(fix((f"new-{name}", "", bad)), github)
+    with pytest.raises(ValueError, match="would not be valid"):
+        check_fix(fix((name, target.files[name][0], bad)), github)
+
+
+def test_a_dialect_can_still_be_fixed(make_settings):
+    """tsconfig.json may have comments, so it was never valid JSON."""
+    files = {"tsconfig.json": ('{\n  // strict\n  "a": 1\n}\n', "100644")}
+    github = FakeGitHub(files).connect(make_settings)
+    assert check_fix(fix(("tsconfig.json", '"a": 1', '"a": 2')), github).after
+
+
+def test_deeply_nested_json_is_refused_not_a_crash(github):
+    with pytest.raises(ValueError):
+        check_fix(fix(("deep.json", "", "[" * 100_000)), github)
+
+
+@pytest.fixture
+def programs(tmp_path, monkeypatch):
+    """Stand-ins for programs that may not be installed here."""
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    monkeypatch.setenv("PATH", str(folder))
+
+    def install(name, script):
+        (folder / name).write_text(f"#!/bin/sh\n{script}\n")
+        (folder / name).chmod(0o755)
+
+    return install
+
+
+JS_ERROR = """echo "$2:3" >&2; echo "SyntaxError: Unexpected token" >&2; exit 1"""
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.mjs", "a.cjs", "a.go"])
+def test_other_languages_are_skipped_without_their_program(programs, github, name):
+    assert check_fix(fix((name, "", "const (")), github).after
+
+
+def test_uses_node_and_gofmt_if_present(programs, github):
+    programs("node", JS_ERROR)
+    programs("gofmt", 'echo "<standard input>:2:1: expected declaration" >&2; exit 2')
+    with pytest.raises(ValueError, match=r"valid JavaScript: SyntaxError: .* \(line 3\)"):
+        check_fix(fix(("a.js", "", "x")), github)
+    with pytest.raises(ValueError, match="valid Go: .*expected declaration"):
+        check_fix(fix(("a.go", "", "x")), github)
+
+
+@pytest.mark.parametrize("script", ["echo 'node: out of memory' >&2; exit 134", "exec sleep 5"])
+def test_a_broken_checker_does_not_block_a_fix(programs, github, monkeypatch, script):
+    monkeypatch.setattr(fixer, "CHECK_SECONDS", 0.2)
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + os.defpath)
+    programs("node", script)
+    programs("gofmt", script)
+    assert check_fix(fix(("a.mjs", "", "x"), ("a.go", "", "x")), github).after
+
+
+def test_checkers_do_not_inherit_the_environment(programs, github, monkeypatch, tmp_path):
+    monkeypatch.setenv("INCI_GITHUB_TOKEN", "gh-token")
+    seen = tmp_path / "seen"
+    programs("gofmt", f"export -p > {seen}")
+    check_fix(fix(("a.go", "", "x")), github)
+    assert "PATH" in seen.read_text() and "gh-token" not in seen.read_text()
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")
+def test_with_the_real_node(github):
+    for name, text in [
+        ("a.js", 'import a from "a";\nexport const b = await a();\n'),
+        ("a.js", 'const a = require("a");\n'),
+        ("a.js", "const a = <div />;\n"),  # JSX, which only a bundler understands
+        ("a.cjs", "process.exit(1);\n"),  # not run
+    ]:
+        assert check_fix(fix((name, "", text)), github).after
+    with pytest.raises(ValueError, match=r"SyntaxError.*line 2"):
+        check_fix(fix(("a.js", "", "let a;\nconst b = (;\n")), github)
 
 
 def test_refuses_too_many_files_and_links(github, make_settings):

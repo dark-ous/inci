@@ -73,10 +73,11 @@ class ClaudeSession:
                 for b in blocks
                 if b.type == "tool_use" and response.stop_reason == "tool_use"
             ],
-            input_tokens=usage.input_tokens
-            + (usage.cache_creation_input_tokens or 0)
-            + (usage.cache_read_input_tokens or 0),
+            input_tokens=usage.input_tokens,  # Claude already leaves the cached ones out
             output_tokens=usage.output_tokens,
+            cache_creation_tokens=usage.cache_creation_input_tokens or 0,
+            cache_read_tokens=usage.cache_read_input_tokens or 0,
+            model=response.model or "",
         )
 
 

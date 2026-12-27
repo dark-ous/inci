@@ -51,7 +51,12 @@ def claude_reply(content, stop):
         "content": content,
         "stop_reason": stop,
         "stop_sequence": None,
-        "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90},
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 90,
+            "cache_creation_input_tokens": 20,
+        },
     }
 
 
@@ -65,7 +70,10 @@ def test_claude_tool_round_trip(api):
     session = ClaudeSession("key", "claude-opus-5-6", "system", TOOLS, base_url=api.url)
     turn = session.send("start")
     assert (turn.calls[0].name, turn.calls[0].arguments) == ("read_log", {"lines": 5})
-    assert (turn.input_tokens, turn.output_tokens) == (100, 5)
+    # Claude reports cached tokens on top of input_tokens, and each kind has its own price.
+    assert (turn.input_tokens, turn.output_tokens) == (10, 5)
+    assert (turn.cache_creation_tokens, turn.cache_read_tokens) == (20, 90)
+    assert turn.model == "claude-opus-5-6"
     assert session.send("hurry", [ToolResult(turn.calls[0], "out", True)]).text == "done"
 
     _, headers, first = api.requests[0]
@@ -135,6 +143,21 @@ def test_gemini_tool_round_trip(api):
     ]  # fmt: skip
     assert second["input"][1]["signature"] == "c2ln"
     assert second["input"][3]["call_id"] == "c1"
+
+
+def test_gemini_cached_tokens_are_counted_once(api):
+    answer = {"type": "model_output", "content": [{"type": "text", "text": "done"}]}
+    status, reply = gemini_reply([answer], "completed")
+    reply["usage"]["total_cached_tokens"] = 8
+    without_usage = {key: value for key, value in reply.items() if key != "usage"}
+    api.replies = [(status, reply), (status, without_usage)]
+    session = GeminiSession("key", "gemini-3.8-flash", "s", TOOLS, base_url=api.url)
+    turn = session.send("x")
+    # Gemini includes cached tokens in the input, but not thoughts in the output.
+    assert (turn.input_tokens, turn.cache_read_tokens) == (2, 8)
+    assert (turn.output_tokens, turn.cache_creation_tokens) == (7, 0)
+    turn = session.send("y")
+    assert (turn.input_tokens, turn.output_tokens, turn.cache_read_tokens) == (0, 0, 0)
 
 
 def test_gemini_does_not_wait_for_a_spent_quota(api):

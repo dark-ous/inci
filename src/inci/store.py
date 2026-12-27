@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
@@ -27,6 +27,9 @@ _SELECT = (
     "LEFT JOIN drafts ON drafts.incident_id = incidents.id "
     "LEFT JOIN storms ON storms.incident_id = incidents.id "
 )
+_IGNORED = "ignored because of your rule: "
+# An alert is updated when its error was seen this often. After that, each time it doubles.
+MILESTONES = (5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000)
 MAX_UNREAD = 3000  # kinds of line kept while the AI reader is unavailable
 
 _SCHEMA = """
@@ -35,6 +38,15 @@ CREATE TABLE IF NOT EXISTS alerts (
     channel TEXT NOT NULL,
     message TEXT NOT NULL,
     sent_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS live_alerts (    -- what a Discord message shows, to keep it current
+    incident_id INTEGER PRIMARY KEY,
+    thread TEXT NOT NULL DEFAULT '',
+    next_count INTEGER NOT NULL DEFAULT 0,  -- repeats at which it is worth an update
+    verdict TEXT NOT NULL DEFAULT '',
+    pull TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS drafts (
     incident_id INTEGER PRIMARY KEY,
@@ -88,6 +100,18 @@ CREATE TABLE IF NOT EXISTS unread (
     UNIQUE (source, shape)
 );
 CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, investigations INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS model_usage (
+    kind TEXT NOT NULL,                     -- investigation, scan or draft
+    model TEXT NOT NULL,
+    requests INTEGER NOT NULL,
+    unpriced INTEGER NOT NULL,              -- requests that are missing from the cost
+    input_tokens INTEGER NOT NULL,          -- without the cached ones
+    output_tokens INTEGER NOT NULL,
+    cache_creation_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cost REAL NOT NULL,                     -- US dollars, at the price of the day
+    PRIMARY KEY (kind, model)
+);
 """
 
 
@@ -139,6 +163,35 @@ class Announcement:
     incident_id: int
     url: str
     attempts: int
+
+
+@dataclass(frozen=True)
+class OutdatedAlert:
+    """A Discord message that no longer shows the current state of its incident."""
+
+    incident: Incident
+    message: str
+    thread: str
+    attempts: int
+
+
+@dataclass(frozen=True)
+class ModelUsage:
+    """Everything one model did for one kind of work."""
+
+    kind: str
+    model: str
+    requests: int
+    unpriced: int
+    input_tokens: int
+    output_tokens: int
+    cache_creation_tokens: int
+    cache_read_tokens: int
+    cost: float
+
+
+def next_milestone(count: int) -> int:
+    return next((m for m in MILESTONES if m > count), 2 * count)
 
 
 def _locked(method):
@@ -323,7 +376,7 @@ class Store:
         with self._transaction():
             self._db.execute(
                 "UPDATE incidents SET state='ignored', result=? WHERE id=?",
-                (json.dumps({"reason": f"ignored because of your rule: {rule}"}), incident_id),
+                (json.dumps({"reason": _IGNORED + rule}), incident_id),
             )
             # The rule is about this error only, so the next one speaks for the rest.
             rows = self._db.execute(
@@ -368,16 +421,68 @@ class Store:
     # Feedback
 
     @_locked
-    def save_alert(self, incident_id: int, channel: str, message: str) -> None:
+    def save_alert(self, incident_id: int, channel: str, message: str, thread: str = "") -> None:
+        with self._transaction():
+            self._db.execute(
+                "INSERT OR REPLACE INTO alerts VALUES (?,?,?,?)",
+                (incident_id, channel, message, self._clock()),
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO live_alerts (incident_id, thread) VALUES (?,?)",
+                (incident_id, thread),
+            )
+
+    @_locked
+    def set_shown(self, incident: Incident) -> None:
+        """Remember what the message shows now: the incident as it was when that was sent."""
         self._db.execute(
-            "INSERT OR REPLACE INTO alerts VALUES (?,?,?,?)",
-            (incident_id, channel, message, self._clock()),
+            "UPDATE live_alerts SET next_count=?, verdict=?, pull=?, attempts=0, retry_at=0 "
+            "WHERE incident_id=?",
+            (
+                next_milestone(incident.count),
+                incident.verdict or "",
+                incident.pull or "",
+                incident.id,
+            ),
         )
 
     @_locked
+    def next_outdated_alert(self) -> OutdatedAlert | None:
+        """A message to update: more repeats, a pull request, or a new verdict from anywhere."""
+        row = self._db.execute(
+            "SELECT id, alerts.message, live.thread, live.attempts FROM live_alerts AS live "
+            "JOIN alerts USING (incident_id) JOIN incidents ON id=incident_id "
+            "LEFT JOIN feedback USING (incident_id) LEFT JOIN pulls USING (incident_id) "
+            "WHERE live.retry_at<=? AND (count>=live.next_count "
+            "OR COALESCE(feedback.verdict, '')<>live.verdict "
+            "OR COALESCE(pulls.url, '')<>live.pull) ORDER BY id LIMIT 1",
+            (self._clock(),),
+        ).fetchone()
+        if not row:
+            return None
+        return OutdatedAlert(self.get(row["id"]), row["message"], row["thread"], row["attempts"])
+
+    @_locked
+    def retry_update(self, alert: OutdatedAlert) -> int:
+        """Try again after a while. Returns the number of failures so far."""
+        attempts = alert.attempts + 1
+        self._db.execute(
+            "UPDATE live_alerts SET attempts=?, retry_at=? WHERE incident_id=?",
+            (attempts, self._clock() + _delay(attempts), alert.incident.id),
+        )
+        return attempts
+
+    @_locked
+    def stop_updating(self, incident_id: int) -> None:
+        """The message is gone, or can no longer be changed."""
+        self._db.execute("DELETE FROM live_alerts WHERE incident_id=?", (incident_id,))
+
+    @_locked
     def recent_alerts(self, max_age: float, limit: int) -> list[tuple[int, str, str]]:
+        """Alerts with a diagnosis that people can judge."""
         rows = self._db.execute(
-            "SELECT incident_id, channel, message FROM alerts WHERE sent_at>=? "
+            "SELECT incident_id, channel, message FROM alerts JOIN incidents ON id=incident_id "
+            "WHERE sent_at>=? AND json_extract(result, '$.report') IS NOT NULL "
             "ORDER BY incident_id DESC LIMIT ?",
             (self._clock() - max_age, limit),
         )
@@ -463,6 +568,71 @@ class Store:
         rows = self._db.execute(_SELECT + "WHERE result IS NOT NULL ORDER BY id")
         found = [self._incident(row) for row in rows]
         return [incident for incident in found if incident.result.get("report")]
+
+    # Statistics
+
+    @_locked
+    def add_usage(
+        self,
+        kind: str,
+        model: str,
+        cost: float | None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> None:
+        """Count one request to a model. A cost of None means that its price is not known."""
+        columns = [field.name for field in fields(ModelUsage)]
+        added = ", ".join(f"{name}={name}+excluded.{name}" for name in columns[2:])
+        self._db.execute(
+            f"INSERT INTO model_usage ({', '.join(columns)}) VALUES (?,?,1,?,?,?,?,?,?) "  # noqa: S608
+            f"ON CONFLICT(kind, model) DO UPDATE SET {added}",
+            (
+                kind,
+                model,
+                cost is None,
+                input_tokens,
+                output_tokens,
+                cache_creation_tokens,
+                cache_read_tokens,
+                cost or 0.0,
+            ),
+        )
+
+    @_locked
+    def model_usage(self) -> list[ModelUsage]:
+        rows = self._db.execute("SELECT * FROM model_usage ORDER BY kind, cost DESC, model")
+        return [ModelUsage(**dict(row)) for row in rows]
+
+    @_locked
+    def ignored_rules(self) -> list[tuple[str, int]]:
+        """How many incidents each of the owner's rules silenced, most first."""
+        rows = self._db.execute(
+            "SELECT json_extract(result, '$.reason') AS reason, COUNT(*) AS total FROM incidents "
+            "WHERE state='ignored' GROUP BY reason ORDER BY total DESC, reason"
+        )
+        return [((row["reason"] or "").removeprefix(_IGNORED), row["total"]) for row in rows]
+
+    @_locked
+    def noisiest_errors(self, limit: int = 5) -> list[tuple[str, int, int]]:
+        """(newest signature, times seen, incidents) of the most frequent errors."""
+        rows = self._db.execute(  # with MAX(id), SQLite takes the signature from that row
+            "SELECT signature, SUM(count) AS seen, COUNT(*) AS incidents, MAX(id) FROM incidents "
+            "GROUP BY fingerprint ORDER BY seen DESC, MAX(id) DESC LIMIT ?",
+            (limit,),
+        )
+        return [(row["signature"], row["seen"], row["incidents"]) for row in rows]
+
+    @_locked
+    def noisiest_sources(self, limit: int = 5) -> list[tuple[str, int, int]]:
+        """(log, times an error was seen in it, incidents)."""
+        rows = self._db.execute(
+            "SELECT source, SUM(count) AS seen, COUNT(*) AS incidents FROM incidents "
+            "GROUP BY source ORDER BY seen DESC, source LIMIT ?",
+            (limit,),
+        )
+        return [tuple(row) for row in rows]
 
     # Lines waiting for the AI reader
 

@@ -1,4 +1,7 @@
-"""Was the diagnosis right? People answer with a reaction in Discord or `inci feedback`."""
+"""Was the diagnosis right? People answer with a reaction in Discord or `inci feedback`.
+
+`inci stats` sums that up, together with what the work cost.
+"""
 
 import logging
 import time
@@ -7,7 +10,8 @@ from collections import Counter
 import httpx2
 
 from ..config import Settings
-from ..store import Store
+from ..redact import Redactor
+from ..store import Incident, Store
 
 log = logging.getLogger(__name__)
 
@@ -70,14 +74,49 @@ class Reactions:
                 self._store.set_reaction(incident_id, verdict_of(found))
 
 
-def stats(store: Store) -> str:
-    rows = store.diagnoses()
+def _count(number: int, one: str, many: str) -> str:
+    return f"{number:,} {one if number == 1 else many}"
+
+
+def usage_lines(store: Store) -> list[str]:
+    """Tokens and estimated cost of every request to a model, whatever came of it."""
+    rows = store.model_usage()
     if not rows:
-        return "No diagnoses yet."
+        return []
+
+    def total(name: str) -> int:
+        return sum(getattr(row, name) for row in rows)
+
+    def dollars(cost: float, unpriced: int, requests: int) -> str:
+        if unpriced == requests:
+            return "unpriced"
+        text = f"${cost:.2f}" if cost >= 1 else f"${cost:.4f}"
+        return f"{text} + {unpriced} unpriced" if unpriced else text
+
+    lines = [
+        f"Tokens: {total('input_tokens'):,} in, {total('cache_creation_tokens'):,} written to "
+        f"cache, {total('cache_read_tokens'):,} read from cache, {total('output_tokens'):,} out"
+    ]
+    requests, unpriced = total("requests"), total("unpriced")
+    lines.append(f"Estimated cost: {dollars(total('cost'), unpriced, requests)}")
+    if unpriced:
+        names = ", ".join(sorted({row.model for row in rows if row.unpriced}))
+        share = f"{unpriced} of {_count(requests, 'request', 'requests')}"
+        lines.append(f"Unpriced: {share}, no known price for {names}")
+    for row in rows:
+        cost = dollars(row.cost, row.unpriced, row.requests)
+        asked = _count(row.requests, "request", "requests")
+        lines.append(f"  {row.kind:13} {row.model:28} {asked}, {cost}")
+    return lines
+
+
+def _review(rows: list[Incident]) -> list[str]:
     reviewed = [row for row in rows if row.verdict]
     lines = [f"Diagnoses: {len(rows)}, reviewed by a person: {len(reviewed)}"]
+    if steps := [row.result["steps"] for row in rows if row.result.get("steps")]:
+        lines.append(f"Average steps per diagnosis: {sum(steps) / len(steps):.1f}")
     if not reviewed:
-        return "\n".join([*lines, "Review one with: inci feedback <id> right|wrong"])
+        return [*lines, "Review one with: inci feedback <id> right|wrong"]
 
     def score(label: str, group: list) -> str:
         right = sum(row.verdict == "right" for row in group)
@@ -92,4 +131,44 @@ def stats(store: Store) -> str:
             lines.append(score(f"{title} {value}", [r for r in reviewed if key(r) == value]))
     if len(reviewed) < 20:
         lines += ["", "Fewer than 20 reviews, so treat these numbers as a hint."]
-    return "\n".join(lines)
+    return lines
+
+
+def _untracked(rows: list[Incident]) -> list[str]:
+    """Older versions counted cached tokens as ordinary ones, so their cost is not known."""
+    old = [row.result for row in rows if "input_tokens" in row.result]
+    old = [result for result in old if "cache_read_tokens" not in result]
+    if not old:
+        return []
+    spent, written = (sum(r.get(key, 0) for r in old) for key in ("input_tokens", "output_tokens"))
+    return [
+        f"Not included: {_count(len(old), 'diagnosis', 'diagnoses')} from before costs were "
+        f"tracked, with {spent:,} tokens in and {written:,} out"
+    ]
+
+
+def stats(store: Store, redact: Redactor | None = None) -> str:
+    """How good the diagnoses were, what they cost, and what causes most of the noise."""
+    redact = redact or Redactor()
+    rows = store.diagnoses()
+
+    def noise(title: str, found: list[tuple[str, int, int]]) -> list[str]:
+        listed = [
+            f"{seen:>7}x in {_count(incidents, 'incident', 'incidents')}  "
+            f"{' '.join(redact(name).split())[:100]}"
+            for name, seen, incidents in found
+        ]
+        return [title, *listed] if listed else []
+
+    ignored = [
+        f"{count:>7}x {' '.join(redact(rule).split())[:100]}"
+        for rule, count in store.ignored_rules()
+    ]
+    sections = [
+        _review(rows) if rows else ["No diagnoses yet."],
+        [*usage_lines(store), *_untracked(rows)],
+        ["Ignored because of your rules:", *ignored] if ignored else [],
+        noise("Noisiest errors:", store.noisiest_errors()),
+        noise("Noisiest logs:", store.noisiest_sources()),
+    ]
+    return "\n\n".join("\n".join(lines) for lines in sections if lines)

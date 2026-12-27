@@ -14,7 +14,15 @@ from pydantic import ValidationError
 from .agent import Ignored, RulesError, read_rules
 from .config import Settings
 from .llm import LLMError, start_session
-from .notify import FeedbackError, Notifier, NotifyError, Reactions, render_text, stats
+from .notify import (
+    FeedbackError,
+    Notifier,
+    NotifyError,
+    Reactions,
+    render_text,
+    stats,
+    usage_lines,
+)
 from .pr import Declined, GitHub, GitHubError, printable, pull_text
 from .redact import Redactor
 from .service import Service, result_of
@@ -136,7 +144,7 @@ def check(settings: Settings, live: bool) -> int:
                 show("ok", "test message sent to Discord")
                 reactions = Reactions(settings, store)
                 if reactions.enabled and sent:
-                    if reactions.read(*sent) is None:
+                    if reactions.read(sent.channel, sent.message) is None:
                         raise FeedbackError("the bot cannot see the alert channel")
                     show("ok", "the bot can read reactions")
             except (NotifyError, FeedbackError) as error:
@@ -171,8 +179,7 @@ def investigate_latest(settings: Settings, path: str) -> int:
         return 0
     store.set_ready(incident_id, result_of(diagnosis))
     print(service.redact(render_text(store.get(incident_id))))
-    tokens = f"{diagnosis.input_tokens} in, {diagnosis.output_tokens} out"
-    print(f"\n{diagnosis.steps} steps, tokens: {tokens}")
+    print("\n".join([f"\n{diagnosis.steps} steps", *usage_lines(store)]))
     return 0
 
 
@@ -272,7 +279,7 @@ def main() -> None:
     feedback_parser.add_argument("note", nargs="?", default="", help="what the cause really was")
     pull_parser = commands.add_parser("pr", help="draft a pull request with a fix")
     pull_parser.add_argument("id", type=int)
-    commands.add_parser("stats", help="show how often diagnoses were right")
+    commands.add_parser("stats", help="show how good the diagnoses were, and what they cost")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -294,7 +301,8 @@ def main() -> None:
         raise SystemExit(draft_pull(settings, args.id))
     if args.command == "stats":
         exists = settings.db_path.exists()
-        print(stats(Store(settings.db_path)) if exists else "No diagnoses yet.")
+        redact = Redactor(settings.secrets)
+        print(stats(Store(settings.db_path), redact) if exists else "No diagnoses yet.")
         return
     if not (settings.log_patterns or settings.docker_patterns or settings.k8s_patterns):
         print(

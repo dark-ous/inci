@@ -61,7 +61,7 @@ sudo journalctl -u inci -f                       # what Inci is doing
 sudo inci incidents                              # recent incidents
 sudo inci incidents 12                           # one report
 sudo inci investigate /var/log/myapp/app.log     # diagnose the newest error now
-sudo inci stats                                  # how often diagnoses were right
+sudo inci stats                                  # accuracy, cost and noise
 git pull && sudo deploy/install.sh               # update
 ```
 
@@ -161,6 +161,9 @@ not change. Each error gets one pull request, and at most 5 are opened a day.
 3. Protect your main branch on GitHub, because a token that can create branches could also push
    to it.
 4. Run `sudo inci check --live`, then `sudo systemctl restart inci`.
+
+Python, JSON and TOML changes must parse before a draft is opened. JavaScript and Go are checked as
+well if `node` or `gofmt` is installed on the server.
 
 Nobody has read an automatic draft before it is opened. So its commit says `[skip ci]`, and your
 checks do not run on it until you push a commit to the branch. Text in a public repository does

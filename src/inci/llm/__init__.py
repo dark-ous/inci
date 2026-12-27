@@ -2,6 +2,7 @@
 
 from ..config import Settings
 from .base import LLMError, Session, ToolCall, ToolResult, ToolSpec, Turn, clean_schema
+from .cost import estimate_cost
 
 __all__ = [
     "LLMError",
@@ -11,6 +12,7 @@ __all__ = [
     "ToolSpec",
     "Turn",
     "clean_schema",
+    "estimate_cost",
     "start_session",
 ]
 

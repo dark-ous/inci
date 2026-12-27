@@ -82,8 +82,10 @@ def main() -> None:
             f"{'PASS' if item['passed'] else 'FAIL'}  {item['case']:20} {item['seconds']}s  {note}"
         )
     passed = sum(item["passed"] for item in results)
+    prompt = ("input_tokens", "cache_creation_tokens", "cache_read_tokens")
     tokens = [
-        sum(item.get(key, 0) for item in results) for key in ("input_tokens", "output_tokens")
+        sum(item.get(key, 0) for item in results for key in keys)
+        for keys in (prompt, ("output_tokens",))
     ]
     print(
         f"\n{settings.model}: {passed}/{len(results)} correct, "

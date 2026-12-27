@@ -106,6 +106,8 @@ their folder:
   approve first? Set `INCI_AUTO_PR=off` and run `inci pr 12`.
 - **Discord alerts**, retried for about a day if Discord is down, even after a restart. If the
   webhook is wrong, Inci says so in its own log and `inci incidents` lists the alert as `unsent`.
+- **Alerts stay current.** The message is updated in place when the error keeps repeating, a draft
+  pull request is opened or someone reviews the diagnosis. This needs no bot.
 - **Still alerts without a diagnosis** if the model is down or the daily limit is reached.
 - **A backup model** takes over when the main one is overloaded, slow or out of quota.
 - **Claude or Gemini**, switched with one line in `.env`.
@@ -119,7 +121,8 @@ inci feedback 12 wrong "the cache was full, not the database"
 ```
 
 The next time that error appears, the agent sees your correction. `inci stats` shows how often
-diagnoses were right, by confidence and by model.
+diagnoses were right, by confidence and by model. It also shows the tokens used, the estimated cost,
+what your rules silenced, and which errors and logs make the most noise.
 
 <sub>The pictures and video are illustrations, based on a failure from the benchmark.</sub>
 
@@ -158,7 +161,7 @@ Without a Discord webhook, the report is printed in terminal 1.
 | `inci investigate app.log` | Diagnose the newest error in a log now |
 | `inci incidents` | List recent incidents, or show one by number |
 | `inci feedback 12 right` | Say if a diagnosis was `right` or `wrong`, with an optional note |
-| `inci stats` | Show how often diagnoses were right |
+| `inci stats` | Show how often diagnoses were right, what they cost, and the noisiest errors |
 | `inci pr 12` | Draft a pull request yourself, after you approve the diff |
 
 To run it for real, follow **[the VPS guide](docs/DEPLOY.md)**. It takes one install script and
@@ -175,10 +178,10 @@ sets up a locked-down systemd service.
 | Risk | What Inci does |
 |---|---|
 | The agent changes something | No shell and no write tools, plus its own Linux user and a read-only filesystem set by systemd |
-| Secrets reach the model or Discord | Common credentials and emails are masked, and secret-looking files are refused |
+| Secrets reach the model or Discord | Common credentials, card numbers and emails are masked, and secret-looking files are refused |
 | Instructions planted in logs | Log text is marked as untrusted, tools are allowlisted, and a person applies every fix |
 | Container access is too powerful | No Docker socket and no `kubectl`. Docker goes through a filter that allows only listing containers and reading logs; Kubernetes uses an account that cannot see secrets or change anything |
-| A bad or malicious code change | Pull requests are always drafts, so a person merges them. Changes are small, and hidden files such as `.github` are off limits. Automatic drafts skip your CI, so unreviewed code does not run there |
+| A bad or malicious code change | Pull requests are always drafts, so a person merges them. Changes are small, their syntax is checked, and hidden files such as `.github` are off limits. Automatic drafts skip your CI, so unreviewed code does not run there |
 | Log data in a public repository | Pull requests leave out the log lines. Automatic ones in a public repository leave out the root cause as well |
 | Runaway cost | Daily limits for investigations and AI readings, a step limit and grouping |
 
@@ -213,6 +216,8 @@ Results are not published yet.
 - More than five new errors within a minute count as one outage, even if they are unrelated. The
   alert lists them, but only the first is investigated (`INCI_STORM_SECONDS`).
 - Alerts go to Discord only.
+- Costs are estimates from a [price list](src/inci/llm/cost.py) in the code, which has to be updated
+  by hand. Models that are not in it are shown as unpriced. Your provider's bill is what counts.
 
 ## Development
 

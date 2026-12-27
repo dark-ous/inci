@@ -43,3 +43,4 @@ select = ["E", "F", "I", "B", "UP", "S"]
 "benchmark/shop/*" = ["S"]
 # Fixed argument lists, no shell, validated inputs.
 "src/inci/agent/tools.py" = ["S603", "S607"]
+"src/inci/pr/fixer.py" = ["S603"]

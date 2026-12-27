@@ -40,14 +40,20 @@ _TCP_STATES = {
     "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT", "09": "LAST_ACK", "0B": "CLOSING",
 }  # fmt: skip
 SENSITIVE = re.compile(
-    r"^\.|secret|credential|password|\.(pem|key|p12|pfx|jks|db|sqlite3?|env)$|^id_(rsa|ed25519|ecdsa)",
+    r"^\.|secret|credential|password|kubeconfig"
+    r"|\.(pem|key|p12|pfx|jks|kdbx|jwk|db|sqlite3?|env|tfvars|tfvars\.json)$"
+    r"|(^|\.)(npmrc|pypirc)$|^id_(rsa|dsa|ed25519|ecdsa)",
     re.I,
 )
 _SKIP_DIRS = {"node_modules", "__pycache__", "venv", "dist", "build", "target"}
 _GIT_EXCLUDES = [
     f":(exclude,icase,glob)**/{p}"
-    for p in (".*", "*secret*", "*credential*", "*password*", "*.pem", "*.key", "*.env")
-]
+    for p in (
+        ".*", "*secret*", "*credential*", "*password*", "*kubeconfig*", "*.pem", "*.key", "*.p12",
+        "*.pfx", "*.jks", "*.kdbx", "*.jwk", "*.env", "*.tfvars", "*.tfvars.json", "npmrc",
+        "*.npmrc", "pypirc", "*.pypirc", "id_rsa*", "id_dsa*", "id_ed25519*", "id_ecdsa*",
+    )
+]  # fmt: skip
 
 # Python cannot interrupt a regular expression, and a bad one can run for hours while blocking
 # every thread. The model may have been talked into one by a log line, so they run in a process

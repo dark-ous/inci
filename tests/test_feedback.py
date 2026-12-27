@@ -134,3 +134,63 @@ def test_opens_a_database_from_an_older_version(tmp_path):
     diagnosed_id, _ = old.record(make_event("app.log", ["ERROR boom"]), 60)
     old.close()
     assert Store(path).get(diagnosed_id).verdict is None
+
+
+def test_stats_show_tokens_cost_and_steps(store):
+    first, second = diagnosed(store, "ERROR a"), diagnosed(store, "ERROR b")
+    for incident_id, steps in ((first, 3), (second, 6)):
+        result = {"report": REPORT, "model": "m", "steps": steps, "cache_read_tokens": 0}
+        store.set_ready(incident_id, result)
+    store.add_usage("investigation", "claude-opus-5-6", 0.5, 1000, 200, 30, 4000)
+    store.add_usage("investigation", "claude-opus-5-6", 0.25, 1000, 200, 30, 4000)
+    store.add_usage("scan", "claude-haiku-5-5", 0.01, 500, 10)
+    text = stats(store)
+    assert "Average steps per diagnosis: 4.5" in text
+    assert "Tokens: 2,500 in, 60 written to cache, 8,000 read from cache, 410 out" in text
+    assert "Estimated cost: $0.7600\n" in text and "npriced" not in text
+    assert "2 requests, $0.7500" in text and "1 request, $0.0100" in text
+
+
+def test_stats_say_what_has_no_price(store):
+    store.add_usage("scan", "mystery-1", None, 500, 10)
+    text = stats(store)
+    assert "Estimated cost: unpriced" in text and "$" not in text
+    store.add_usage("draft", "claude-opus-5-6", 2.5, 500, 10)
+    text = stats(store)
+    assert "Estimated cost: $2.50 + 1 unpriced" in text
+    assert "Unpriced: 1 of 2 requests, no known price for mystery-1" in text
+
+
+def test_stats_do_not_price_diagnoses_from_older_versions(store):
+    old = {"report": REPORT, "model": "claude-opus-5-6", "steps": 2}
+    store.set_ready(diagnosed(store), old | {"input_tokens": 90_000, "output_tokens": 1000})
+    text = stats(store)
+    assert "Not included: 1 diagnosis from" in text and "90,000 tokens in" in text
+    assert "$" not in text
+
+
+def test_stats_show_ignored_rules_and_noise(store):
+    for word, repeats in (("a", 1), ("b token=hunter22", 7), ("c", 3)):
+        for _ in range(repeats):
+            incident_id, _ = store.record(make_event(f"{word[0]}.log", [f"ERROR {word}"]), 60)
+        if word != "a":
+            store.set_ignored(incident_id, "Never report health checks.")
+    store._clock.now += 100
+    store.record(make_event("c.log", ["ERROR c"]), 60)
+    text = stats(store)
+    assert text.startswith("No diagnoses yet.") and "hunter22" not in text
+    assert "2x Never report health checks." in text
+    errors = text.split("Noisiest errors:\n")[1].split("\n\n")[0].splitlines()
+    assert errors[0].split()[:4] == ["7x", "in", "1", "incident"] and "ERROR b" in errors[0]
+    assert errors[1].split()[:4] == ["4x", "in", "2", "incidents"] and "ERROR c" in errors[1]
+    logs = text.split("Noisiest logs:\n")[1].splitlines()
+    assert [line.split()[-1] for line in logs] == ["b.log", "c.log", "a.log"]
+
+
+def test_only_diagnosed_alerts_are_judged(store):
+    judged = diagnosed(store, "ERROR a")
+    other, _ = store.record(make_event("app.log", ["ERROR b"]), 60)
+    store.set_ready(other, {"reason": "daily limit"})
+    for incident_id in (judged, other):
+        store.save_alert(incident_id, "7", "5")
+    assert [row[0] for row in store.recent_alerts(1000, 20)] == [judged]

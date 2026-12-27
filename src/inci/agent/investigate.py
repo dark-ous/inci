@@ -73,6 +73,8 @@ class Diagnosis:
     input_tokens: int
     output_tokens: int
     model: str = ""
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 SUBMIT = ToolSpec("submit_report", "Submit the final report.", clean_schema(Report))
@@ -179,7 +181,7 @@ def investigate(
     briefing = redact(_briefing(incident, previous, others))
     seen = [_squash(redact(incident.text)), _squash(redact(_others(incident, others)))]
     text, results = briefing, []
-    input_tokens = output_tokens = 0
+    input_tokens = output_tokens = cache_creation = cache_read = 0
     rejected = False
     deadline = time.monotonic() + MAX_SECONDS
 
@@ -191,6 +193,8 @@ def investigate(
         turn = session.send(text, results)
         input_tokens += turn.input_tokens
         output_tokens += turn.output_tokens
+        cache_creation += turn.cache_creation_tokens
+        cache_read += turn.cache_read_tokens
         text, results = "", []
         for call in turn.calls:
             if rules and call.name == IGNORE.name:
@@ -218,7 +222,14 @@ def investigate(
                 message = f"These quotes are not in anything you were shown:\n{listed}\nFix them."
                 results.append(ToolResult(call, message, True))
                 continue
-            return Diagnosis(report, step, input_tokens, output_tokens)
+            return Diagnosis(
+                report,
+                step,
+                input_tokens,
+                output_tokens,
+                cache_creation_tokens=cache_creation,
+                cache_read_tokens=cache_read,
+            )
         if not turn.calls:
             text = "Call submit_report to finish, or a tool to keep investigating."
     raise LLMError(f"no report after {max_steps} steps")

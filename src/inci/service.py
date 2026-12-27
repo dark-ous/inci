@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from typing import TypeVar
 
 import httpx2
@@ -26,7 +27,7 @@ from .agent import (
 from .agent.investigate import investigate
 from .agent.scan import scan
 from .config import Settings
-from .llm import LLMError, Session, ToolResult, Turn, start_session
+from .llm import LLMError, Session, ToolResult, Turn, estimate_cost, start_session
 from .notify import Notifier, NotifyError, Reactions
 from .pr import (
     DECLINE,
@@ -48,6 +49,7 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 MAX_ATTEMPTS = 3
+MAX_UPDATES = 5  # changes to sent alerts in one round, so that new ones never wait long
 MAX_DELIVERIES = 50  # attempts to reach Discord; with the growing pauses that is about a day
 HEARTBEAT_SECONDS = 60
 STOP_SECONDS = 5  # how long a stop waits for an answer from a model
@@ -59,11 +61,12 @@ class _Stopped(BaseException):
 
 
 class _Stoppable:
-    """A model session that ends between two turns once Inci is stopping."""
+    """A model session that ends between two turns once Inci is stopping, and counts each one."""
 
-    def __init__(self, session: Session, stop: threading.Event):
+    def __init__(self, session: Session, stop: threading.Event, count: Callable[[Turn], None]):
         self._session = session
         self._stop = stop
+        self._count = count
 
     def _check(self) -> None:
         if self._stop.is_set():
@@ -72,6 +75,7 @@ class _Stoppable:
     def send(self, text: str = "", results: list[ToolResult] | None = None) -> Turn:
         self._check()
         turn = self._session.send(text, results)
+        self._count(turn)  # paid for, even if nothing comes of it
         self._check()
         return turn
 
@@ -187,8 +191,20 @@ class Service:
                 raise _Stopped
         raise AssertionError("no model")
 
-    def _session(self, system: str, tools: list, model: str) -> Session:
-        return _Stoppable(self._session_factory(self.settings, system, tools, model), self._stop)
+    def _session(self, kind: str, system: str, tools: list, model: str) -> Session:
+        session = self._session_factory(self.settings, system, tools, model)
+        return _Stoppable(session, self._stop, partial(self._count, kind, model))
+
+    def _count(self, kind: str, asked: str, turn: Turn) -> None:
+        tokens = (
+            turn.input_tokens,
+            turn.output_tokens,
+            turn.cache_creation_tokens,
+            turn.cache_read_tokens,
+        )
+        if any(tokens):
+            model = turn.model or asked
+            self.store.add_usage(kind, model, estimate_cost(model, *tokens), *tokens)
 
     def _watch(self) -> None:
         watchers = [self.watcher, *self.containers]
@@ -214,6 +230,7 @@ class Service:
         # If Discord is down, one attempt in each round is enough to find out.
         if self._send_alerts():
             self._announce_pulls()
+            self._update_alerts()
         self.reactions.poll()
 
     def _send_alerts(self) -> bool:
@@ -231,8 +248,9 @@ class Service:
             self.store.set_sent(incident.id)
             if self.settings.auto_pr and self.settings.can_draft and worth_drafting(incident):
                 self.store.queue_draft(incident.id)
-            if sent and (incident.result or {}).get("report"):
+            if sent:
                 self.store.save_alert(incident.id, *sent)
+                self.store.set_shown(incident)
         return True
 
     def _announce_pulls(self) -> None:
@@ -246,6 +264,24 @@ class Service:
                     return
                 log.error("pull request for incident %d never announced: %s", number, error)
             self.store.finish_announcement(item.incident_id)
+
+    def _update_alerts(self) -> None:
+        """Keep sent alerts current. They are a convenience, so a failure only costs the update."""
+        for _ in range(MAX_UPDATES):
+            alert = self.store.next_outdated_alert()
+            if not alert:
+                return
+            number = alert.incident.id
+            try:
+                self.notifier.update(alert.incident, alert.message, alert.thread)
+            except NotifyError as error:
+                if not self._give_up(error, self.store.retry_update(alert)):
+                    log.warning("alert for incident %d not updated: %s", number, error)
+                    return
+                log.warning("alert for incident %d is no longer updated: %s", number, error)
+                self.store.stop_updating(number)
+                continue
+            self.store.set_shown(alert.incident)
 
     @staticmethod
     def _give_up(error: NotifyError, attempts: int) -> bool:
@@ -278,7 +314,7 @@ class Service:
         reported = self.store.active_signatures(self.settings.quiet_minutes * 60)
 
         def use(model: str) -> list[ErrorEvent]:
-            session = self._session(system, [REPORT], model)
+            session = self._session("scan", system, [REPORT], model)
             return scan(session, self.redact, lines, reported)
 
         try:
@@ -298,7 +334,7 @@ class Service:
         steps = self.settings.max_steps
 
         def use(model: str) -> Diagnosis | Ignored:
-            session = self._session(system, tools, model)
+            session = self._session("investigation", system, tools, model)
             found = investigate(
                 session, self.toolbox, self.redact, incident, previous, steps, rules, others
             )
@@ -313,7 +349,7 @@ class Service:
         system, folder = with_rules(FIX_SYSTEM, rules), self.settings.github_folder
 
         def use(model: str) -> Change:
-            session = self._session(system, tools, model)
+            session = self._session("draft", system, tools, model)
             steps = self.settings.max_steps
             return propose(session, self.toolbox, self.redact, incident, github, folder, steps)
 
@@ -389,4 +425,6 @@ def result_of(diagnosis: Diagnosis) -> dict:
         "steps": diagnosis.steps,
         "input_tokens": diagnosis.input_tokens,
         "output_tokens": diagnosis.output_tokens,
+        "cache_creation_tokens": diagnosis.cache_creation_tokens,
+        "cache_read_tokens": diagnosis.cache_read_tokens,
     }

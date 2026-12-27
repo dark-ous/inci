@@ -1,12 +1,13 @@
 import signal
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
 from inci.llm import LLMError, ToolCall, Turn
 from inci.notify.discord import NotifyError
-from inci.service import MAX_DELIVERIES, Service
+from inci.service import MAX_DELIVERIES, MAX_UPDATES, Service
 from inci.sources.detector import make_event
 from inci.store import Store
 
@@ -500,3 +501,129 @@ def test_the_model_hears_about_other_errors(world):
     world.clock.now += 7200
     world.log("ERROR first")
     assert "REGRESSION" in prompts[-1] and "ERROR second" not in prompts[-1]
+
+
+class LiveInbox(Inbox):
+    """Discord with a message id for each alert."""
+
+    def __init__(self):
+        super().__init__()
+        self.updates, self.error = [], None
+
+    def send(self, incident):
+        super().send(incident)
+        return "7", f"m{incident.id}", "9"
+
+    def update(self, incident, message, thread=""):
+        if self.error:
+            self.tries += 1
+            raise self.error
+        self.updates.append((message, thread, incident.count, incident.verdict, incident.pull))
+
+
+@pytest.fixture
+def live(world):
+    world.inbox = LiveInbox()
+    world.start(storm_seconds=0).log("ERROR boom\nINFO end")
+    assert len(world.inbox.sent) == 1 and world.inbox.updates == []
+    return world
+
+
+def test_an_alert_follows_its_incident(live):
+    incident_id = live.inbox.sent[0].id
+    live.log("ERROR boom\nINFO end")
+    assert live.inbox.updates == []  # twice is not worth an update
+    live.log("ERROR boom\n" * 5 + "INFO end")
+    assert live.inbox.updates.pop() == (f"m{incident_id}", "9", 7, None, None)
+    live.store.set_feedback(incident_id, "wrong", "the cache")  # as `inci feedback` does
+    live.tick()
+    assert live.inbox.updates.pop()[3] == "wrong"
+    live.store.save_pull(incident_id, "https://pull/1", announce=True)
+    live.tick()
+    assert live.inbox.updates.pop()[4] == "https://pull/1"
+    assert live.inbox.pulls == [(incident_id, "https://pull/1")]  # still announced
+    live.tick(3)
+    assert live.inbox.updates == [] and len(live.inbox.sent) == 1
+
+
+def test_undiagnosed_alerts_are_updated_too(world):
+    world.inbox = LiveInbox()
+    world.start(max_investigations_per_day=0).log("ERROR boom\nINFO end")
+    world.log("ERROR boom\n" * 5 + "INFO end")
+    assert len(world.inbox.updates) == 1
+
+
+def test_a_deleted_message_is_left_alone(live):
+    live.inbox.error = NotifyError("Discord returned HTTP 404", permanent=True)
+    live.store.set_feedback(live.inbox.sent[0].id, "wrong")
+    live.tick(3)
+    assert live.inbox.tries == 2  # the alert, and one update
+    live.inbox.error = None
+    live.log("ERROR other\nINFO end")
+    assert len(live.inbox.sent) == 2 and live.inbox.updates == []
+
+
+def test_an_update_is_retried_after_an_outage(live):
+    live.inbox.error = NotifyError("down")
+    live.store.set_feedback(live.inbox.sent[0].id, "wrong")
+    live.tick(3)
+    assert live.inbox.tries == 2 and live.inbox.updates == []
+    live.inbox.error = None
+    live.clock.now += 31
+    live.tick()
+    assert [update[3] for update in live.inbox.updates] == ["wrong"]
+
+
+def test_updates_are_spread_out(live):
+    for number in range(MAX_UPDATES + 2):
+        incident_id, _ = live.store.record(make_event(f"{number}.log", ["ERROR x"]), 60)
+        live.store.set_ready(incident_id, {"reason": "limit"})
+        live.store.set_sent(incident_id)
+        live.store.save_alert(incident_id, "7", f"n{number}")
+    live.service._deliver()
+    assert len(live.inbox.updates) == MAX_UPDATES
+    live.service._deliver()
+    assert len(live.inbox.updates) == MAX_UPDATES + 2
+
+
+def spend(world, model="", **tokens):
+    answer = world.model.send
+
+    def send(text="", results=None):
+        return replace(answer(text, results), model=model, **tokens)
+
+    world.model.send = send
+
+
+def test_every_request_is_counted(world):
+    spend(
+        world,
+        input_tokens=1000,
+        output_tokens=100,
+        cache_creation_tokens=200,
+        cache_read_tokens=5000,
+    )
+    models = {"model_override": "claude-opus-5-6", "scan_model_override": "mystery-1"}
+    world.start(reading="both", scan_minutes=60, **models).log("ERROR boom")
+    world.service._next_scan = 0
+    world.tick(1)
+    investigation, scan = world.store.model_usage()
+    assert (investigation.kind, investigation.model) == ("investigation", "claude-opus-5-6")
+    assert investigation.cost == pytest.approx(0.004 + 0.002 + 0.001 + 0.001)
+    assert (scan.kind, scan.model, scan.unpriced, scan.cost) == ("scan", "mystery-1", 1, 0)
+    result = world.inbox.sent[0].result
+    assert (result["input_tokens"], result["output_tokens"]) == (1000, 100)
+    assert (result["cache_creation_tokens"], result["cache_read_tokens"]) == (200, 5000)
+
+
+def test_ignored_and_failed_work_is_counted_too(world, rules):
+    world.model.ignore = RULE
+    spend(world, model="claude-haiku-5-5", input_tokens=1000)
+    world.start(rules_dir=rules, model_override="claude-opus-5-6").log("ERROR health check failed")
+    (row,) = world.store.model_usage()
+    assert (row.model, row.requests) == ("claude-haiku-5-5", 1)  # the model that answered
+    world.model.ignore = "an invented rule"
+    world.start(rules_dir=rules, max_steps=2).log("ERROR other")
+    assert world.store.recent()[0].state == "new"
+    (row,) = world.store.model_usage()
+    assert row.requests > 1

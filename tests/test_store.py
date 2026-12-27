@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from inci.sources.detector import make_event
-from inci.store import Store
+from inci.store import Store, next_milestone
 
 
 class Clock:
@@ -192,3 +192,64 @@ def test_an_ignored_lead_passes_the_role_on(store):
     assert lead.id == ids[1] and lead.result is None and lead.lead is None
     assert len(lead.grouped) == 3 and store.get(ids[0]).grouped == ()
     assert store.get(ids[4]).lead == ids[1]
+
+
+def test_an_alert_is_outdated_when_something_changes(store, clock):
+    incident_id, _ = store.record(EVENT, 60)
+    store.save_alert(incident_id, "7", "5", "9")
+    store.set_shown(store.get(incident_id))
+    assert store.next_outdated_alert() is None
+
+    def refresh():
+        alert = store.next_outdated_alert()
+        assert (alert.message, alert.thread, alert.attempts) == ("5", "9", 0)
+        store.set_shown(alert.incident)
+        assert store.next_outdated_alert() is None
+        return alert.incident
+
+    updates = []
+    for _ in range(59):
+        store.record(EVENT, 60)
+        if store.next_outdated_alert():
+            updates.append(refresh().count)
+    assert updates == [5, 10, 25, 50]
+    store.set_reaction(incident_id, "right")
+    assert refresh().verdict == "right"
+    store.set_feedback(incident_id, "wrong")
+    assert refresh().verdict == "wrong"
+    store.save_pull(incident_id, "https://pull/1")
+    assert refresh().pull == "https://pull/1"
+
+
+def test_a_change_during_an_update_is_not_lost(store):
+    incident_id, _ = store.record(EVENT, 60)
+    store.save_alert(incident_id, "7", "5")
+    sent = store.get(incident_id)
+    store.set_feedback(incident_id, "wrong")
+    store.set_shown(sent)
+    assert store.next_outdated_alert().incident.verdict == "wrong"
+
+
+def test_milestones_never_end():
+    seen, count = [], 0
+    while count < 100_000:
+        count = next_milestone(count)
+        seen.append(count)
+    assert seen[:3] == [5, 10, 25] and seen[-4:] == [20_000, 40_000, 80_000, 160_000]
+
+
+def test_alerts_from_an_older_version_are_left_alone(store):
+    incident_id, _ = store.record(EVENT, 60)
+    store.save_alert(incident_id, "7", "5")
+    store._db.execute("DELETE FROM live_alerts")
+    store.set_feedback(incident_id, "wrong")
+    assert store.next_outdated_alert() is None
+
+
+def test_usage_adds_up(store):
+    store.add_usage("scan", "a", 0.5, 1, 2, 3, 4)
+    store.add_usage("scan", "a", None, 10, 20, 30, 40)
+    (row,) = store.model_usage()
+    assert (row.requests, row.unpriced, row.cost) == (2, 1, 0.5)
+    tokens = (row.input_tokens, row.output_tokens, row.cache_creation_tokens, row.cache_read_tokens)
+    assert tokens == (11, 22, 33, 44)

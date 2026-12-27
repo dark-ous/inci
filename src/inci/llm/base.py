@@ -35,8 +35,11 @@ class ToolResult:
 class Turn:
     text: str
     calls: list[ToolCall] = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int = 0  # not counting the two kinds of cached tokens below
+    output_tokens: int = 0  # thinking included
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
+    model: str = ""  # the one that answered, which may not be the one that was asked
 
 
 def clean_schema(model: type[BaseModel]) -> dict:

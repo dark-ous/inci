@@ -6,9 +6,16 @@ them against the files on GitHub before anything is shown or sent.
 
 import ast
 import difflib
+import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -20,6 +27,7 @@ from .github import File, GitHub, GitHubError
 
 MAX_FILES = 5
 MAX_CHANGED_LINES = 200
+CHECK_SECONDS = 10
 
 FIX_SYSTEM = """\
 You are Inci, preparing a small code change that fixes one diagnosed production error. A person
@@ -98,6 +106,87 @@ def _repo_path(folder: str, path: str) -> str:
     return str(PurePosixPath(folder, *parts))
 
 
+def _parses(parse: Callable[[str], object]) -> Callable[[str], str]:
+    def problem(text: str) -> str:
+        try:
+            parse(text)
+        except (SyntaxError, ValueError, RecursionError) as error:
+            return str(error) or type(error).__name__
+        return ""
+
+    return problem
+
+
+def _output(program: str, *args: str, text: str = "") -> str:
+    """What a syntax checker says. Empty if it is not installed or cannot run here."""
+    path = shutil.which(program)
+    if not path:
+        return ""
+    try:
+        result = subprocess.run(
+            [path, *args],
+            input=text.encode(),
+            capture_output=True,
+            timeout=CHECK_SECONDS,
+            env={"PATH": os.defpath},  # without NODE_OPTIONS and Inci's own credentials
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stderr.decode("utf-8", "replace") if result.returncode else ""
+
+
+def _javascript(suffix: str) -> Callable[[str], str]:
+    def check(text: str, suffix: str) -> str:
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                file = Path(folder, f"check{suffix}")
+                file.write_text(text, encoding="utf-8")
+                output = _output("node", "--check", str(file))
+        except (OSError, UnicodeError):
+            return ""
+        # Anything else is a problem with Node.js, not with the code.
+        error = re.search(r"^SyntaxError: .*", output, re.M)
+        line = re.search(r":(\d+)$", output, re.M)
+        return f"{error[0]} (line {line[1]})" if error and line else error[0] if error else ""
+
+    def problem(text: str) -> str:
+        found = check(text, suffix)
+        if suffix != ".js" or not found:
+            return found
+        # Older versions of Node.js need the name to see that a file is a module. JSX is neither.
+        return "" if "token '<'" in found or not check(text, ".mjs") else found
+
+    return problem
+
+
+def _go(text: str) -> str:
+    output = _output("gofmt", "-e", text=text)
+    return output.splitlines()[0] if output.startswith("<standard input>:") else ""
+
+
+# None of these run the code. They return what is wrong, or nothing.
+_CHECKS: dict[str, tuple[str, Callable[[str], str]]] = {
+    ".py": ("Python", _parses(ast.parse)),
+    ".json": ("JSON", _parses(json.loads)),
+    ".toml": ("TOML", _parses(tomllib.loads)),
+    ".js": ("JavaScript", _javascript(".js")),
+    ".mjs": ("JavaScript", _javascript(".mjs")),
+    ".cjs": ("JavaScript", _javascript(".cjs")),
+    ".go": ("Go", _go),
+}
+
+
+def _check_syntax(path: str, old: File | None, new: File) -> None:
+    language, problem = _CHECKS.get(PurePosixPath(path).suffix.lower(), ("", None))
+    if not problem or not (error := problem(new.text)):
+        return
+    # A file that never passed is in a dialect, such as tsconfig.json with its comments.
+    if old and problem(old.text):
+        return
+    raise ValueError(f"{path} would not be valid {language}: {error}")
+
+
 def check_fix(fix: Fix, github: GitHub, folder: str = "") -> Change:
     """Apply the edits in memory. Raises ValueError with a message the model can act on."""
     before: dict[str, File | None] = {}
@@ -133,11 +222,7 @@ def check_fix(fix: Fix, github: GitHub, folder: str = "") -> Change:
     for path, file in after.items():
         if before[path] == file:
             raise ValueError(f"{path}: the edits change nothing")
-        if path.endswith(".py"):
-            try:
-                ast.parse(file.text)
-            except (SyntaxError, ValueError) as error:
-                raise ValueError(f"{path} would not be valid Python: {error}") from None
+        _check_syntax(path, before[path], file)
     change = Change(fix, before, after)
     lines = change.diff().splitlines()
     changed = sum(line[:1] in "+-" and line[:3] not in ("+++", "---") for line in lines if line)

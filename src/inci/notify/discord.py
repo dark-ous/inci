@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import NamedTuple
 
 import httpx2
 
@@ -19,6 +20,14 @@ class NotifyError(Exception):
     def __init__(self, message: str, permanent: bool = False):
         super().__init__(message)
         self.permanent = permanent
+
+
+class Sent(NamedTuple):
+    """Where a message is. `thread` is empty unless the webhook posts into a thread."""
+
+    channel: str
+    message: str
+    thread: str = ""
 
 
 def _clip(text: str, limit: int) -> str:
@@ -76,6 +85,10 @@ def discord_payload(incident: Incident, hint: str = "") -> dict:
         field("Reported with", f"#{incident.lead}", True)
     field("Status", _status(incident), True)
     field("Seen", f"{incident.count}×", True)
+    if incident.verdict:
+        field("Review", f"Marked {incident.verdict} by a person", True)
+    if incident.pull:
+        field("Draft pull request", _clip(incident.pull, 300))
     return {
         "username": "Inci",
         "allowed_mentions": {"parse": []},
@@ -98,12 +111,9 @@ def render_text(incident: Incident) -> str:
     for item in embed["fields"]:
         separator = " " if item["inline"] else "\n"
         lines += ["", f"{item['name']}:{separator}{item['value'].replace('```', '').strip()}"]
-    if incident.verdict:
-        note = f": {incident.note}" if incident.note else ""
-        lines += ["", f"Marked {incident.verdict} by a person{note}"]
-    if incident.pull:
-        lines += ["", f"Draft pull request: {incident.pull}"]
-    elif incident.draft:
+    if incident.note:
+        lines += ["", f"The reviewer wrote: {incident.note}"]
+    if incident.draft and not incident.pull:
         lines += ["", f"No draft pull request: {incident.draft}"]
     return "\n".join([*lines, "", embed["footer"]["text"]])
 
@@ -125,23 +135,41 @@ class Notifier:
             hint = "Was this right? React with ✅ or ❌"
         else:
             hint = f"Was this right? inci feedback {incident.id} right|wrong"
-        return f"{hint}\nDraft a fix: inci pr {incident.id}" if self._can_draft else hint
+        can_draft = self._can_draft and not incident.pull
+        return f"{hint}\nDraft a fix: inci pr {incident.id}" if can_draft else hint
 
-    def send(self, incident: Incident) -> tuple[str, str] | None:
-        """Send one alert. Returns Discord's channel and message id, if there are any."""
+    def _redacted(self, incident: Incident) -> Incident:
         # The model's words get redacted too, in case it repeats a secret. This comes before
         # layout, because a mask can be longer than what it replaces.
-        incident = replace(
+        return replace(
             incident,
             signature=self._redact(incident.signature),
             text=self._redact(incident.text),
             result=self._clean(incident.result),
             grouped=tuple(self._redact(item) for item in incident.grouped),
         )
+
+    def send(self, incident: Incident) -> Sent | None:
+        """Send one alert. Returns where Discord put it, if it says so."""
+        incident = self._redacted(incident)
         if self._url:
             return self._post(discord_payload(incident, self._hint(incident)))
         print(render_text(incident), flush=True)
         return None
+
+    def update(self, incident: Incident, message: str, thread: str = "") -> None:
+        """Change an alert that was already sent. The webhook may do that without a bot."""
+        if not self._url:
+            return
+        incident = self._redacted(incident)
+        payload = discord_payload(incident, self._hint(incident))
+        del payload["username"]  # it cannot change after sending
+        url = httpx2.URL(self._url)
+        url = url.copy_with(path=f"{url.path.rstrip('/')}/messages/{message}")
+        # Discord only finds a message in a thread if it is told which one.
+        self._request(
+            "PATCH", url.copy_merge_params({"thread_id": thread} if thread else {}), payload
+        )
 
     def send_pull(self, incident_id: int, url: str) -> None:
         text = f"Draft pull request for #{incident_id}: {url}\nReview it before merging."
@@ -152,7 +180,7 @@ class Notifier:
         else:
             print(text, flush=True)
 
-    def send_test(self) -> tuple[str, str] | None:
+    def send_test(self) -> Sent | None:
         return self._post({"username": "Inci", "content": "Inci is connected."})
 
     def _clean(self, value):
@@ -165,11 +193,20 @@ class Notifier:
             return {key: self._clean(item) for key, item in value.items()}
         return value
 
-    def _post(self, payload: dict) -> tuple[str, str] | None:
+    def _post(self, payload: dict) -> Sent | None:
+        url = httpx2.URL(self._url)
+        response = self._request("POST", url.copy_merge_params({"wait": "true"}), payload)
+        try:
+            message = response.json()
+            thread = url.params.get("thread_id", "")
+            return Sent(str(message["channel_id"]), str(message["id"]), thread)
+        except (ValueError, KeyError, TypeError):
+            return None  # it was delivered, so do not send it again
+
+    def _request(self, method: str, url: httpx2.URL, payload: dict) -> httpx2.Response:
         # The URL is a credential, so errors must never include it.
         try:
-            url = httpx2.URL(self._url).copy_merge_params({"wait": "true"})
-            response = self._client.post(url, json=payload)
+            response = self._client.request(method, url, json=payload)
         except httpx2.HTTPError as error:
             raise NotifyError(f"Discord unreachable: {type(error).__name__}") from None
         status = response.status_code
@@ -177,8 +214,4 @@ class Notifier:
             # A deleted webhook or a refused message stays that way; a rate limit (429) does not.
             permanent = 400 <= status < 500 and status != 429
             raise NotifyError(f"Discord returned HTTP {status}", permanent)
-        try:
-            message = response.json()
-            return str(message["channel_id"]), str(message["id"])
-        except (ValueError, KeyError, TypeError):
-            return None  # it was delivered, so do not send it again
+        return response

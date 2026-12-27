@@ -71,6 +71,47 @@ def test_bad_calls_become_errors(box, name, args):
     assert box.run(name, args)[1]
 
 
+SECRET_FILES = [
+    "prod.tfvars", "prod.tfvars.json", ".npmrc", "npmrc", ".pypirc", "prod.pypirc", "kubeconfig",
+    "kubeconfig.yaml", "prod-kubeconfig", "team.kdbx", "signing.jwk", "id_dsa", "id_rsa",
+    "store.p12",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("name", SECRET_FILES)
+def test_secret_files_are_blocked_everywhere(box, app, name):
+    (app / "deploy").mkdir()
+    (app / "deploy" / name).write_text("swordfish\n")
+    output, failed = box.run("read_source", {"path": f"deploy/{name}"})
+    assert failed and "secrets" in output
+    assert box.run("search_source", {"text": "swordfish"})[0] == "no matches"
+    assert name not in box.run("list_source", {})[0].splitlines()
+
+
+@pytest.mark.parametrize("name", ["main.tf", "npm.py", "keyboard.py", "package.json", "pid_dsa.c"])
+def test_ordinary_files_are_not_blocked(box, app, name):
+    (app / name).write_text("hello\n")
+    assert box.run("read_source", {"path": name}) == ("1: hello", False)
+
+
+def test_commits_do_not_show_secret_files(app, make_settings):
+    def git(*args):
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run(["git", "-C", str(app), *identity, *args], check=True, capture_output=True)
+
+    git("init")
+    (app / "deploy").mkdir()
+    for name in SECRET_FILES:
+        (app / name).write_text("swordfish\n")
+        (app / "deploy" / name.upper()).write_text("swordfish\n")
+    git("add", "--all", "--force")
+    git("commit", "-m", "first")
+    box = Toolbox(make_settings(source_dir=app), lambda: [], Redactor())
+    commit = box.run("recent_commits", {})[0].split()[0]
+    diff, failed = box.run("show_commit", {"commit": commit})
+    assert not failed and "PORT = 80" in diff and "swordfish" not in diff
+
+
 def test_git_tools(app, make_settings):
     def git(*args):
         identity = ["-c", "user.name=t", "-c", "user.email=t@t"]

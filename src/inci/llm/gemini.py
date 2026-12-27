@@ -71,6 +71,8 @@ class GeminiSession:
             s.model_dump(mode="json", by_alias=True, exclude_none=True) for s in steps
         ]
         usage = response.usage
+        prompt = (usage and usage.total_input_tokens) or 0
+        cached = min(prompt, (usage and usage.total_cached_tokens) or 0)
         return Turn(
             text=response.output_text or "",
             calls=[
@@ -78,9 +80,11 @@ class GeminiSession:
                 for s in steps
                 if s.type == "function_call"
             ],
-            input_tokens=(usage and usage.total_input_tokens) or 0,
+            input_tokens=prompt - cached,  # Gemini counts the cached ones as input too
             output_tokens=((usage and usage.total_output_tokens) or 0)
             + ((usage and usage.total_thought_tokens) or 0),
+            cache_read_tokens=cached,
+            model=str(response.model or ""),
         )
 
     def _create(self):
