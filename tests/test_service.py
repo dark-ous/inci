@@ -1,8 +1,13 @@
+import signal
+import threading
+import time
+
 import pytest
 
 from inci.llm import LLMError, ToolCall, Turn
 from inci.notify.discord import NotifyError
-from inci.service import Service
+from inci.service import MAX_DELIVERIES, Service
+from inci.sources.detector import make_event
 from inci.store import Store
 
 REPORT = {
@@ -24,12 +29,21 @@ class Clock:
 
 class Inbox:
     def __init__(self):
-        self.sent, self.broken = [], False
+        self.sent, self.pulls, self.tries = [], [], 0
+        self.broken = self.permanent = False
+
+    def _try(self):
+        self.tries += 1
+        if self.broken:
+            raise NotifyError("down", self.permanent)
 
     def send(self, incident):
-        if self.broken:
-            raise NotifyError("down")
+        self._try()
         self.sent.append(incident)
+
+    def send_pull(self, incident_id, url):
+        self._try()
+        self.pulls.append((incident_id, url))
 
 
 class Model:
@@ -231,3 +245,209 @@ def test_undelivered_alert_survives_restart(world):
     world.clock.now += 100
     world.start()
     assert len(world.inbox.sent) == 1
+
+
+def test_a_wrong_webhook_is_not_retried(world):
+    world.inbox.broken = world.inbox.permanent = True
+    world.start().log("ERROR boom\nERROR other")
+    world.tick(4)
+    assert {incident.state for incident in world.store.recent()} == {"unsent"}
+    world.inbox.broken = False
+    world.clock.now += 1e6
+    world.tick()
+    assert world.inbox.tries == 2 and world.inbox.sent == []
+
+
+def test_a_long_outage_is_survived_but_not_retried_forever(world):
+    world.inbox.broken = True
+    world.start().log("ERROR boom")
+    for _ in range(MAX_DELIVERIES - 2):
+        world.clock.now += 1800
+        world.tick()
+    assert world.store.recent()[0].state == "ready"
+    world.clock.now += 1800
+    world.tick()
+    assert world.store.recent()[0].state == "unsent"
+    world.clock.now += 1e6
+    world.tick()
+    assert world.inbox.tries == MAX_DELIVERIES
+
+
+def test_an_outage_costs_one_attempt_in_each_round(world):
+    world.start(max_investigations_per_day=0)
+    for number in range(3):
+        event = make_event("app.log", [f"ERROR boom {'abc'[number]}"])
+        world.store.set_ready(world.store.record(event, 60)[0], {"reason": "x"})
+    world.inbox.broken = True
+    world.service._deliver()
+    assert world.inbox.tries == 1
+
+
+@pytest.fixture
+def opened(world):
+    """An incident whose pull request was just opened."""
+    world.start()
+    incident_id, _ = world.store.record(make_event("app.log", ["ERROR boom"]), 60)
+    world.store.set_sent(incident_id)
+    world.store.save_pull(incident_id, "https://pull/1", announce=True)
+    return world
+
+
+def test_a_failed_announcement_is_retried_after_a_restart(opened):
+    opened.inbox.broken = True
+    opened.tick(3)
+    assert opened.inbox.tries == 1  # it waits before the next attempt
+    opened.store.close()
+    opened.inbox.broken = False
+    opened.clock.now += 100
+    opened.start().tick(3)
+    assert [url for _, url in opened.inbox.pulls] == ["https://pull/1"]
+
+
+@pytest.mark.parametrize("permanent,tries", [(True, 1), (False, MAX_DELIVERIES)])
+def test_announcements_are_given_up_too(opened, permanent, tries):
+    opened.inbox.broken, opened.inbox.permanent = True, permanent
+    for _ in range(MAX_DELIVERIES + 5):
+        opened.clock.now += 1800
+        opened.tick(1)
+    assert opened.inbox.tries == tries and opened.store.next_announcement() is None
+    assert opened.store.recent()[0].pull == "https://pull/1"
+
+
+def wait_for(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def running(world, monkeypatch):
+    """The real loop with both threads, and a model that thinks until it is released."""
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    world.thinking, world.release = threading.Event(), threading.Event()
+    answer, threads = world.model.send, []
+
+    def slow(text="", results=None):
+        world.thinking.set()
+        assert world.release.wait(10)
+        return answer(text, results)
+
+    def run(**settings):
+        world.start(poll_seconds=0.01, **settings)
+        world.model.send = slow
+        world.failure = None
+
+        def target():
+            try:
+                world.service.run()
+            except Exception as error:
+                world.failure = error
+
+        world.thread = threading.Thread(target=target)
+        world.thread.start()
+        threads.append(world.thread)
+        return world
+
+    def write(text):
+        with open(world.path, "a") as file:
+            file.write(text + "\n")
+
+    world.run, world.write = run, write
+    yield world
+    world.release.set()
+    for thread in threads:
+        world.service._on_signal()
+        thread.join(10)
+
+
+def test_a_slow_model_does_not_hold_up_the_rest(running, monkeypatch):
+    beats = []
+    running.run()
+    monkeypatch.setattr(running.service, "_heartbeat", lambda: beats.append(1))
+    monkeypatch.setattr(running.service.reactions, "poll", lambda: beats.append(2))
+    running.write("ERROR first")
+    assert running.thinking.wait(10)
+    running.write("ERROR second")
+    wait_for(lambda: len(running.store.recent()) == 2)
+    wait_for(lambda: running.store.position(str(running.path))[1] == running.path.stat().st_size)
+    ready, _ = running.store.record(make_event("x", ["ERROR ready"]), 60)
+    running.store.set_ready(ready, {"reason": "limit"})
+    wait_for(lambda: [incident.id for incident in running.inbox.sent] == [ready])
+    beats.clear()
+    wait_for(lambda: {1, 2} <= set(beats))
+    assert running.service._asking
+    running.release.set()
+    wait_for(lambda: len(running.inbox.sent) == 3)
+
+
+def test_stopping_waits_for_the_worker(running):
+    running.run().write("ERROR boom")
+    assert running.thinking.wait(10)
+    running.service._on_signal()
+    running.release.set()
+    running.thread.join(10)
+    assert not running.thread.is_alive() and running.failure is None
+    assert "inci-model" not in {thread.name for thread in threading.enumerate()}
+    (incident,) = running.store.recent()
+    assert (incident.state, incident.attempts) == ("new", 0)
+
+
+def test_stopping_does_not_wait_for_a_hanging_model(running, monkeypatch):
+    monkeypatch.setattr("inci.service.STOP_SECONDS", 0.05)
+    running.run().write("ERROR boom")
+    assert running.thinking.wait(10)
+    running.service._on_signal()
+    running.thread.join(5)
+    assert not running.thread.is_alive()
+    # An answer that arrives too late changes nothing.
+    running.release.set()
+    wait_for(lambda: "inci-model" not in {thread.name for thread in threading.enumerate()})
+    (incident,) = running.store.recent()
+    assert (incident.state, incident.attempts) == ("new", 0)
+
+
+def test_stopping_lets_other_work_finish(running, monkeypatch):
+    monkeypatch.setattr("inci.service.STOP_SECONDS", 0)
+    busy, done = threading.Event(), []
+
+    def open_draft():
+        busy.set()
+        time.sleep(0.3)
+        done.append(1)
+
+    running.run()
+    running.service._draft_next = open_draft
+    assert busy.wait(10)
+    running.service._on_signal()
+    running.thread.join(10)
+    assert done
+
+
+def test_a_broken_worker_ends_the_process(running, monkeypatch):
+    running.run()
+    monkeypatch.setattr(running.store, "next_draft", lambda: 1 / 0)
+    running.thread.join(10)
+    assert isinstance(running.failure, ZeroDivisionError)
+
+
+def test_lines_that_arrive_during_a_scan_are_kept(world):
+    world.start(reading="agent", scan_minutes=60)
+    world.log("INFO first\nINFO order 1")
+    assert len(world.store.unread()) == 2
+    answer, source = world.model.send, str(world.path)
+
+    def send(text="", results=None):
+        world.store.add_unread(
+            [
+                (source, source, "INFO order #", "INFO order 2", "INFO order 3", 2),
+                (source, source, "INFO new", "INFO new", "INFO new", 1),
+            ]
+        )
+        return answer(text, results)
+
+    world.model.send = send
+    world.service._next_scan = 0
+    world.tick(1)
+    left = {line.last: line.count for line in world.store.unread()}
+    assert left == {"INFO order 3": 2, "INFO new": 1}

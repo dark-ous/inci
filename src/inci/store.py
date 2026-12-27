@@ -2,10 +2,13 @@
 
 import json
 import sqlite3
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,6 +36,11 @@ CREATE TABLE IF NOT EXISTS drafts (
     outcome TEXT NOT NULL DEFAULT ''        -- empty while an automatic draft is waiting
 );
 CREATE TABLE IF NOT EXISTS pulls (incident_id INTEGER PRIMARY KEY, url TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS announcements (  -- pull requests Discord has not heard about yet
+    incident_id INTEGER PRIMARY KEY,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS feedback (
     incident_id INTEGER PRIMARY KEY,
     verdict TEXT NOT NULL,                  -- right or wrong
@@ -40,6 +48,7 @@ CREATE TABLE IF NOT EXISTS feedback (
     origin TEXT NOT NULL                    -- cli or discord; discord never replaces cli
 );
 CREATE TABLE IF NOT EXISTS positions (
+    -- For a container: how many lines were read at the newest time, and that time.
     path TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS incidents (
@@ -51,7 +60,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     count INTEGER NOT NULL DEFAULT 1,
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL,
-    state TEXT NOT NULL DEFAULT 'new',      -- new -> ready -> sent, or new -> ignored
+    state TEXT NOT NULL DEFAULT 'new',      -- new -> ready -> sent or unsent, or new -> ignored
     attempts INTEGER NOT NULL DEFAULT 0,    -- failures in the current state
     retry_at REAL NOT NULL DEFAULT 0,
     result TEXT                             -- JSON: report, or the reason there is none
@@ -103,24 +112,65 @@ class SeenLine:
     count: int
 
 
+@dataclass(frozen=True)
+class Announcement:
+    """A pull request that people still have to be told about."""
+
+    incident_id: int
+    url: str
+    attempts: int
+
+
+def _locked(method):
+    """Run a method to its end before another thread may use the database."""
+
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return run
+
+
+def _delay(attempts: int) -> float:
+    """Back off exponentially, up to 30 minutes."""
+    return min(30 * 2 ** (attempts - 1), 1800)
+
+
 class Store:
+    """Safe to share between threads: every public method holds the lock until it is done."""
+
     def __init__(self, path: Path | str, clock: Callable[[], float] = time.time):
-        self._db = sqlite3.connect(path, isolation_level=None, timeout=10)
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(path, isolation_level=None, timeout=10, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(_SCHEMA)
         self._clock = clock
 
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        self._db.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
+
+    @_locked
     def close(self) -> None:
         self._db.close()
 
     # File positions
 
+    @_locked
     def position(self, path: str) -> tuple[int, int] | None:
         row = self._db.execute("SELECT inode, offset FROM positions WHERE path=?", (path,))
         found = row.fetchone()
         return (found["inode"], found["offset"]) if found else None
 
+    @_locked
     def save_position(self, path: str, inode: int, offset: int) -> None:
         self._db.execute(
             "INSERT INTO positions VALUES (?,?,?) ON CONFLICT(path) "
@@ -128,11 +178,13 @@ class Store:
             (path, inode, offset),
         )
 
+    @_locked
     def forget_position(self, path: str) -> None:
         self._db.execute("DELETE FROM positions WHERE path=?", (path,))
 
     # Incidents
 
+    @_locked
     def record(self, event: "ErrorEvent", quiet_seconds: float) -> tuple[int, bool]:
         """Count a repeat, or open a new incident. Returns (id, is_new)."""
         now = self._clock()
@@ -152,6 +204,7 @@ class Store:
         )
         return cursor.lastrowid, True
 
+    @_locked
     def next_in_state(self, state: str) -> Incident | None:
         row = self._db.execute(
             _SELECT + "WHERE state=? AND retry_at<=? ORDER BY id LIMIT 1",
@@ -159,14 +212,17 @@ class Store:
         ).fetchone()
         return self._incident(row) if row else None
 
+    @_locked
     def get(self, incident_id: int) -> Incident | None:
         row = self._db.execute(_SELECT + "WHERE id=?", (incident_id,)).fetchone()
         return self._incident(row) if row else None
 
+    @_locked
     def recent(self, limit: int = 20) -> list[Incident]:
         rows = self._db.execute(_SELECT + "ORDER BY id DESC LIMIT ?", (limit,))
         return [self._incident(row) for row in rows]
 
+    @_locked
     def previous(self, incident: Incident, limit: int = 3) -> list[Incident]:
         rows = self._db.execute(
             _SELECT + "WHERE fingerprint=? AND id<? AND result IS NOT NULL "
@@ -175,31 +231,40 @@ class Store:
         )
         return [self._incident(row) for row in rows]
 
+    @_locked
     def set_ready(self, incident_id: int, result: dict) -> None:
         self._db.execute(
             "UPDATE incidents SET state='ready', result=?, attempts=0, retry_at=0 WHERE id=?",
             (json.dumps(result), incident_id),
         )
 
+    @_locked
     def set_ignored(self, incident_id: int, rule: str) -> None:
         self._db.execute(
             "UPDATE incidents SET state='ignored', result=? WHERE id=?",
             (json.dumps({"reason": f"ignored because of your rule: {rule}"}), incident_id),
         )
 
+    @_locked
     def set_sent(self, incident_id: int) -> None:
         self._db.execute("UPDATE incidents SET state='sent' WHERE id=?", (incident_id,))
 
+    @_locked
+    def set_unsent(self, incident_id: int) -> None:
+        """Give up on an alert. It is still listed by `inci incidents`."""
+        self._db.execute("UPDATE incidents SET state='unsent' WHERE id=?", (incident_id,))
+
+    @_locked
     def retry_later(self, incident: Incident) -> int:
-        """Back off exponentially, up to 30 minutes. Returns the number of failures so far."""
+        """Try again after a while. Returns the number of failures so far."""
         attempts = incident.attempts + 1
-        delay = min(30 * 2 ** (attempts - 1), 1800)
         self._db.execute(
             "UPDATE incidents SET attempts=?, retry_at=? WHERE id=?",
-            (attempts, self._clock() + delay, incident.id),
+            (attempts, self._clock() + _delay(attempts), incident.id),
         )
         return attempts
 
+    @_locked
     def active_signatures(self, quiet_seconds: float) -> list[str]:
         rows = self._db.execute(
             "SELECT signature FROM incidents WHERE last_seen>=? ORDER BY id DESC LIMIT 30",
@@ -209,12 +274,14 @@ class Store:
 
     # Feedback
 
+    @_locked
     def save_alert(self, incident_id: int, channel: str, message: str) -> None:
         self._db.execute(
             "INSERT OR REPLACE INTO alerts VALUES (?,?,?,?)",
             (incident_id, channel, message, self._clock()),
         )
 
+    @_locked
     def recent_alerts(self, max_age: float, limit: int) -> list[tuple[int, str, str]]:
         rows = self._db.execute(
             "SELECT incident_id, channel, message FROM alerts WHERE sent_at>=? "
@@ -223,11 +290,13 @@ class Store:
         )
         return [tuple(row) for row in rows]
 
+    @_locked
     def set_feedback(self, incident_id: int, verdict: str, note: str = "") -> None:
         self._db.execute(
             "INSERT OR REPLACE INTO feedback VALUES (?,?,?,'cli')", (incident_id, verdict, note)
         )
 
+    @_locked
     def set_reaction(self, incident_id: int, verdict: str | None) -> None:
         """Follow the reactions, unless someone already answered with `inci feedback`."""
         if verdict is None:
@@ -241,16 +310,20 @@ class Store:
             (incident_id, verdict),
         )
 
+    @_locked
     def queue_draft(self, incident_id: int) -> None:
         self._db.execute("INSERT OR IGNORE INTO drafts (incident_id) VALUES (?)", (incident_id,))
 
+    @_locked
     def next_draft(self) -> Incident | None:
         row = self._db.execute(_SELECT + "WHERE drafts.outcome='' ORDER BY id LIMIT 1").fetchone()
         return self._incident(row) if row else None
 
+    @_locked
     def finish_draft(self, incident_id: int, outcome: str) -> None:
         self._db.execute("UPDATE drafts SET outcome=? WHERE incident_id=?", (outcome, incident_id))
 
+    @_locked
     def has_pull(self, fingerprint: str) -> bool:
         """Whether this error already has a pull request, from any of its incidents."""
         return bool(
@@ -260,9 +333,39 @@ class Store:
             ).fetchone()
         )
 
-    def save_pull(self, incident_id: int, url: str) -> None:
-        self._db.execute("INSERT OR REPLACE INTO pulls VALUES (?,?)", (incident_id, url))
+    @_locked
+    def save_pull(self, incident_id: int, url: str, announce: bool = False) -> None:
+        with self._transaction():
+            self._db.execute("INSERT OR REPLACE INTO pulls VALUES (?,?)", (incident_id, url))
+            if announce:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO announcements (incident_id) VALUES (?)", (incident_id,)
+                )
 
+    @_locked
+    def next_announcement(self) -> Announcement | None:
+        row = self._db.execute(
+            "SELECT incident_id, url, attempts FROM announcements JOIN pulls USING (incident_id) "
+            "WHERE retry_at<=? ORDER BY incident_id LIMIT 1",
+            (self._clock(),),
+        ).fetchone()
+        return Announcement(**dict(row)) if row else None
+
+    @_locked
+    def retry_announcement(self, item: Announcement) -> int:
+        """Try again after a while. Returns the number of failures so far."""
+        attempts = item.attempts + 1
+        self._db.execute(
+            "UPDATE announcements SET attempts=?, retry_at=? WHERE incident_id=?",
+            (attempts, self._clock() + _delay(attempts), item.incident_id),
+        )
+        return attempts
+
+    @_locked
+    def finish_announcement(self, incident_id: int) -> None:
+        self._db.execute("DELETE FROM announcements WHERE incident_id=?", (incident_id,))
+
+    @_locked
     def diagnoses(self) -> list[Incident]:
         rows = self._db.execute(_SELECT + "WHERE result IS NOT NULL ORDER BY id")
         found = [self._incident(row) for row in rows]
@@ -270,38 +373,51 @@ class Store:
 
     # Lines waiting for the AI reader
 
+    @_locked
     def add_unread(self, rows: list[tuple]) -> None:
         if not rows:
             return
-        self._db.execute("BEGIN")
-        self._db.executemany(
-            "INSERT INTO unread (source, identity, shape, first, last, count) "
-            "VALUES (?,?,?,?,?,?) ON CONFLICT(source, shape) "
-            "DO UPDATE SET last=excluded.last, count=count+excluded.count",
-            rows,
-        )
-        self._db.execute(
-            "DELETE FROM unread WHERE id <= (SELECT MAX(id) FROM unread) - ?", (MAX_UNREAD,)
-        )
-        self._db.execute("COMMIT")
+        with self._transaction():
+            self._db.executemany(
+                "INSERT INTO unread (source, identity, shape, first, last, count) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(source, shape) "
+                "DO UPDATE SET last=excluded.last, count=count+excluded.count",
+                rows,
+            )
+            self._db.execute(
+                "DELETE FROM unread WHERE id <= (SELECT MAX(id) FROM unread) - ?", (MAX_UNREAD,)
+            )
 
+    @_locked
     def unread(self) -> list[SeenLine]:
         rows = self._db.execute(
             "SELECT id, source, identity, first, last, count FROM unread ORDER BY source, id"
         )
         return [SeenLine(**dict(row)) for row in rows]
 
-    def clear_unread(self) -> None:
-        self._db.execute("DELETE FROM unread")
+    @_locked
+    def clear_unread(self, read: list[SeenLine] | None = None) -> None:
+        """Forget the lines that were read, but not those that arrived in the meantime."""
+        if read is None:
+            read = self.unread()
+        with self._transaction():
+            self._db.executemany(
+                "UPDATE unread SET count=count-?, first=last WHERE id=?",
+                [(line.count, line.id) for line in read],
+            )
+            self._db.execute("DELETE FROM unread WHERE count<=0")
 
     # Daily limits
 
+    @_locked
     def try_use_investigation(self, limit: int) -> bool:
         return self._try_use("", limit)
 
+    @_locked
     def try_use_pull(self, limit: int) -> bool:
         return self._try_use("pr ", limit)
 
+    @_locked
     def try_use_scan(self, limit: int) -> bool:
         return self._try_use("scan ", limit)
 

@@ -26,7 +26,7 @@ from .agent import (
 from .agent.investigate import investigate
 from .agent.scan import scan
 from .config import Settings
-from .llm import LLMError, Session, start_session
+from .llm import LLMError, Session, ToolResult, Turn, start_session
 from .notify import Notifier, NotifyError, Reactions
 from .pr import (
     DECLINE,
@@ -48,15 +48,41 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 MAX_ATTEMPTS = 3
+MAX_DELIVERIES = 50  # attempts to reach Discord; with the growing pauses that is about a day
 HEARTBEAT_SECONDS = 60
+STOP_SECONDS = 5  # how long a stop waits for an answer from a model
 REST_SECONDS = 600  # how long a model that failed is left alone, if there is a backup
 
 
 class _Stopped(BaseException):
-    """Ends a slow model request at shutdown. Not an Exception, so nothing swallows it."""
+    """Ends the model's work at shutdown. Not an Exception, so nothing swallows it."""
+
+
+class _Stoppable:
+    """A model session that ends between two turns once Inci is stopping."""
+
+    def __init__(self, session: Session, stop: threading.Event):
+        self._session = session
+        self._stop = stop
+
+    def _check(self) -> None:
+        if self._stop.is_set():
+            raise _Stopped
+
+    def send(self, text: str = "", results: list[ToolResult] | None = None) -> Turn:
+        self._check()
+        turn = self._session.send(text, results)
+        self._check()
+        return turn
 
 
 class Service:
+    """Two threads share the work, so that a slow model never holds up the logs.
+
+    The main one reads logs, sends alerts and proves that Inci is alive. The other does everything
+    that waits for a model. They only meet in the store.
+    """
+
     def __init__(
         self,
         settings: Settings,
@@ -80,6 +106,7 @@ class Service:
         self._connect = connect
         self._stop = threading.Event()
         self._asking = False
+        self._crash: BaseException | None = None
         self._resting: dict[str, float] = {}
         self._last_heartbeat = float("-inf")
 
@@ -87,19 +114,57 @@ class Service:
         for name in (signal.SIGINT, signal.SIGTERM):
             signal.signal(name, self._on_signal)
         log.info("watching %d log files with %s", len(self.watcher.paths()), self.settings.model)
-        while not self._stop.is_set():
-            try:
-                self.tick()
-            except _Stopped:
-                break  # the unfinished incident is picked up at the next start
-            self._heartbeat()
-            self._stop.wait(self.settings.poll_seconds)
+        # A daemon, so that a request which hangs cannot keep the process alive.
+        worker = threading.Thread(target=self._work, name="inci-model", daemon=True)
+        worker.start()
+        try:
+            while not self._stop.is_set():
+                self._watch()
+                self._deliver()
+                self._heartbeat()
+                self._stop.wait(self.settings.poll_seconds)
+        finally:
+            self._stop.set()
+            self._join(worker)
+        if self._crash:  # end with an error, so that systemd starts Inci again
+            raise self._crash
         log.info("stopped")
+
+    def tick(self) -> None:
+        """One round of all the work, in order and on this thread."""
+        self._watch()
+        self._diagnose_next()
+        self._deliver()
+        self._draft_next()
+        self._deliver()
+
+    def _work(self) -> None:
+        """The second thread."""
+        try:
+            while not self._stop.is_set():
+                self._diagnose_next()
+                self._draft_next()
+                self._stop.wait(self.settings.poll_seconds)
+        except _Stopped:
+            pass  # whatever was unfinished is picked up at the next start
+        except BaseException as error:
+            self._crash = error
+            self._stop.set()
+
+    def _join(self, worker: threading.Thread) -> None:
+        """Wait for the worker, but not for long if all it does is wait for a model.
+
+        Anything else, such as opening a pull request, must not be left half done.
+        """
+        deadline = time.monotonic() + STOP_SECONDS
+        while worker.is_alive():
+            worker.join(0.05)
+            if self._asking and time.monotonic() >= deadline:
+                log.info("left an unfinished model request; it starts over next time")
+                return
 
     def _on_signal(self, *_) -> None:
         self._stop.set()
-        if self._asking:
-            raise _Stopped
 
     def _ask(self, main_model: str, use: Callable[[str], T]) -> T:
         """Run `use` with the main model, or with the backup if that fails or did recently."""
@@ -118,9 +183,14 @@ class Service:
                     log.warning("%s failed (%s); trying the backup model", model, error)
         finally:
             self._asking = False
+            if self._stop.is_set():  # _join may have left already, so nothing may follow
+                raise _Stopped
         raise AssertionError("no model")
 
-    def tick(self) -> None:
+    def _session(self, system: str, tools: list, model: str) -> Session:
+        return _Stoppable(self._session_factory(self.settings, system, tools, model), self._stop)
+
+    def _watch(self) -> None:
         watchers = [self.watcher, *self.containers]
         for watcher in watchers:
             self._record(watcher.poll())
@@ -128,26 +198,58 @@ class Service:
             self.store.add_unread(self._buffer.drain())
         for watcher in watchers:
             watcher.commit()
+
+    def _diagnose_next(self) -> None:
         if self._buffer and time.monotonic() >= self._next_scan:
             self._next_scan = time.monotonic() + self.settings.scan_minutes * 60
             self._scan()
         if incident := self.store.next_in_state("new"):
             self._investigate(incident)
+
+    def _draft_next(self) -> None:
+        if incident := self.store.next_draft():
+            self._draft(incident)
+
+    def _deliver(self) -> None:
+        # If Discord is down, one attempt in each round is enough to find out.
+        if self._send_alerts():
+            self._announce_pulls()
+        self.reactions.poll()
+
+    def _send_alerts(self) -> bool:
+        """Send what is ready. Returns False if Discord seems to be down."""
         while incident := self.store.next_in_state("ready"):
             try:
                 sent = self.notifier.send(incident)
             except NotifyError as error:
+                if self._give_up(error, self.store.retry_later(incident)):
+                    log.error("incident %d not sent, giving up: %s", incident.id, error)
+                    self.store.set_unsent(incident.id)
+                    continue
                 log.warning("incident %d not sent: %s", incident.id, error)
-                self.store.retry_later(incident)
-            else:
-                self.store.set_sent(incident.id)
-                if self.settings.auto_pr and self.settings.can_draft and worth_drafting(incident):
-                    self.store.queue_draft(incident.id)
-                if sent and (incident.result or {}).get("report"):
-                    self.store.save_alert(incident.id, *sent)
-        self.reactions.poll()
-        if incident := self.store.next_draft():
-            self._draft(incident)
+                return False
+            self.store.set_sent(incident.id)
+            if self.settings.auto_pr and self.settings.can_draft and worth_drafting(incident):
+                self.store.queue_draft(incident.id)
+            if sent and (incident.result or {}).get("report"):
+                self.store.save_alert(incident.id, *sent)
+        return True
+
+    def _announce_pulls(self) -> None:
+        while item := self.store.next_announcement():
+            try:
+                self.notifier.send_pull(item.incident_id, item.url)
+            except NotifyError as error:
+                number = item.incident_id
+                if not self._give_up(error, self.store.retry_announcement(item)):
+                    log.warning("pull request for incident %d not announced: %s", number, error)
+                    return
+                log.error("pull request for incident %d never announced: %s", number, error)
+            self.store.finish_announcement(item.incident_id)
+
+    @staticmethod
+    def _give_up(error: NotifyError, attempts: int) -> bool:
+        return error.permanent or attempts >= MAX_DELIVERIES
 
     def _new_reader(self, source: str, identity: str = "") -> LineReader:
         on_line = self._buffer.add if self._buffer else None
@@ -171,7 +273,7 @@ class Service:
         reported = self.store.active_signatures(self.settings.quiet_minutes * 60)
 
         def use(model: str) -> list[ErrorEvent]:
-            session = self._session_factory(self.settings, system, [REPORT], model)
+            session = self._session(system, [REPORT], model)
             return scan(session, self.redact, lines, reported)
 
         try:
@@ -181,7 +283,7 @@ class Service:
             return
         log.info("read %d kinds of line, found %d problems", len(lines), len(events))
         self._record(events)
-        self.store.clear_unread()
+        self.store.clear_unread(lines)
 
     def diagnose(self, incident: Incident) -> Diagnosis | Ignored:
         rules = self.rules.text()
@@ -190,7 +292,7 @@ class Service:
         steps = self.settings.max_steps
 
         def use(model: str) -> Diagnosis | Ignored:
-            session = self._session_factory(self.settings, system, tools, model)
+            session = self._session(system, tools, model)
             found = investigate(
                 session, self.toolbox, self.redact, incident, previous, steps, rules
             )
@@ -205,7 +307,7 @@ class Service:
         system, folder = with_rules(FIX_SYSTEM, rules), self.settings.github_folder
 
         def use(model: str) -> Change:
-            session = self._session_factory(self.settings, system, tools, model)
+            session = self._session(system, tools, model)
             steps = self.settings.max_steps
             return propose(session, self.toolbox, self.redact, incident, github, folder, steps)
 
@@ -237,11 +339,7 @@ class Service:
         except Exception as error:  # one bad draft must not stop the watcher
             log.exception("drafting for incident %d failed", incident.id)
             return f"failed: {type(error).__name__}"
-        self.store.save_pull(incident.id, url)
-        try:
-            self.notifier.send_pull(incident.id, url)
-        except NotifyError as error:
-            log.warning("pull request for incident %d not announced: %s", incident.id, error)
+        self.store.save_pull(incident.id, url, announce=True)
         return "opened"
 
     def _investigate(self, incident: Incident) -> None:

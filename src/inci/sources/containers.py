@@ -26,7 +26,8 @@ log = logging.getLogger(__name__)
 
 POLL_SECONDS = 5.0
 SETTLE_SECONDS = 1.0
-MAX_BYTES = 2_000_000  # per container per poll
+MAX_BYTES = 2_000_000  # per request, unless one second of the log is larger than that
+MAX_BURST = 16_000_000  # per container per poll
 TAIL_LINES = 5000
 MAX_LINE = 20_000
 
@@ -37,11 +38,15 @@ class ContainerError(Exception):
     """The API refused or could not be reached."""
 
 
+class Unreachable(ContainerError):
+    """No answer at all, so the same request may work later."""
+
+
 @dataclass(frozen=True)
 class Container:
     name: str  # what the agent sees, e.g. docker:api or k8s:shop/api-7d9f-x2x/api
     identity: str  # the same for every replica
-    path: str  # API path of its log
+    path: str  # API path of its log; empty if it has none
     params: tuple[tuple[str, str], ...]
     status: str
     problem: str = ""  # set when the state itself is an error
@@ -83,7 +88,10 @@ class _Api:
     def containers(self) -> list[Container]:
         raise NotImplementedError
 
-    def fetch(self, container: Container, since: int, previous: bool = False) -> bytes:
+    def fetch(
+        self, container: Container, since: int, limit: int, previous: bool = False
+    ) -> tuple[bytes, bool]:
+        """The log from `since` on, or a little earlier. Also says if `limit` cut it short."""
         raise NotImplementedError
 
     def tail(self, container: Container) -> bytes:
@@ -93,19 +101,19 @@ class _Api:
         """Harmless checks that this access is as limited as it should be."""
         return []
 
-    def _get(self, path: str, params: dict) -> tuple[bytes, str]:
+    def _get(self, path: str, params: dict, limit: int) -> tuple[bytes, str]:
         try:
             with self._client.stream("GET", path, params=params) as response:
                 if response.status_code != 200:
                     raise ContainerError(f"{self.label} returned HTTP {response.status_code}")
-                data = b""
+                data = bytearray()
                 for chunk in response.iter_bytes():
                     data += chunk
-                    if len(data) >= MAX_BYTES * 2:
+                    if len(data) >= limit:
                         break
-                return data, response.headers.get("content-type", "")
+                return bytes(data), response.headers.get("content-type", "")
         except (httpx2.HTTPError, OSError) as error:  # OSError: the token file is unreadable
-            raise ContainerError(f"{self.label} unreachable: {type(error).__name__}") from error
+            raise Unreachable(f"{self.label} unreachable: {type(error).__name__}") from error
 
     def _json(self, path: str, params: dict) -> dict | list:
         try:
@@ -114,7 +122,7 @@ class _Api:
                 raise ContainerError(f"{self.label} returned HTTP {response.status_code}")
             return response.json()
         except (httpx2.HTTPError, OSError) as error:  # OSError: the token file is unreadable
-            raise ContainerError(f"{self.label} unreachable: {type(error).__name__}") from error
+            raise Unreachable(f"{self.label} unreachable: {type(error).__name__}") from error
         except ValueError as error:
             raise ContainerError(f"{self.label} sent an unreadable answer") from error
 
@@ -170,18 +178,20 @@ class DockerApi(_Api):
                 found.append(f"Docker access can {meaning}; use the filter in deploy/docker")
         return found
 
-    def _logs(self, container: Container, extra: dict) -> bytes:
-        data, kind = self._get(container.path, {**dict(container.params), **extra})
+    def _logs(self, container: Container, extra: dict, limit: int) -> tuple[bytes, bool]:
+        data, kind = self._get(container.path, {**dict(container.params), **extra}, limit)
         # Containers with a terminal send plain text; older versions send no type.
         framed = "multiplexed" in kind or ("raw-stream" not in kind and data[1:4] == b"\0\0\0")
-        return unframe(data) if framed else data
+        return unframe(data) if framed else data, len(data) >= limit
 
-    def fetch(self, container: Container, since: int, previous: bool = False) -> bytes:
+    def fetch(
+        self, container: Container, since: int, limit: int, previous: bool = False
+    ) -> tuple[bytes, bool]:
         seconds, fraction = divmod(since, 10**9)
-        return self._logs(container, {"since": f"{seconds}.{fraction:09}"})
+        return self._logs(container, {"since": f"{seconds}.{fraction:09}"}, limit)
 
     def tail(self, container: Container) -> bytes:
-        return self._logs(container, {"tail": str(TAIL_LINES)})
+        return self._logs(container, {"tail": str(TAIL_LINES)}, MAX_BYTES * 2)[0]
 
 
 class KubernetesApi(_Api):
@@ -229,24 +239,33 @@ class KubernetesApi(_Api):
         workload = owner.get("name", metadata["name"])
         if owner.get("kind") == "ReplicaSet":  # name-<hash>, new on every deploy
             workload = workload.rsplit("-", 1)[0]
+        # A pod that is being deleted stops its containers, often with an exit code.
+        deleting = "deletionTimestamp" in metadata
+        failed, reason = status.get("phase") == "Failed", status.get("reason", "")
         found = []
         states = status.get("initContainerStatuses", []) + status.get("containerStatuses", [])
         for item in states:
             container = item["name"]
             state = item.get("state", {})
             waiting = state.get("waiting") or {}
+            stopped = state.get("terminated") or {}
             last = (item.get("lastState") or {}).get("terminated") or {}
             restarts = item.get("restartCount", 0)
             label = f"{namespace}/{workload}/{container}"
             text = f"{status.get('phase', '?')}, {', '.join(state) or 'unknown'}"
             text += f", ready {item.get('ready')}, restarts {restarts}"
+            if stopped:
+                text += f", exit {stopped.get('reason')} code {stopped.get('exitCode')}"
             problem = ""
+            # What happened to the whole pod explains the exit, and is reported below.
+            if not deleting and not (failed and reason):
+                problem = _crash(label, stopped) or _crash(label, last)
             if waiting.get("reason") in self._BAD_WAITING:
                 text += f", {waiting['reason']}"
                 problem = f"ERROR container {label} is in {waiting['reason']}"
             if last.get("reason"):
                 text += f", last exit {last['reason']} code {last.get('exitCode')}"
-            if last.get("reason") == "OOMKilled":
+            if "OOMKilled" in (stopped.get("reason"), last.get("reason")):
                 problem = f"ERROR container {label} was killed for using too much memory"
             found.append(
                 Container(
@@ -260,18 +279,36 @@ class KubernetesApi(_Api):
                     restarts=restarts,
                 )
             )
+        if failed and (reason or not deleting and not any(c.problem for c in found)):
+            # An evicted pod often lists no containers, so it gets an entry of its own.
+            found.append(
+                Container(
+                    name=f"k8s:{namespace}/{metadata['name']}",
+                    identity=f"k8s:{namespace}/{workload}",
+                    path="",
+                    params=(),
+                    status=f"Failed, {reason or 'no reason'}: {status.get('message', '')[:300]}",
+                    problem=f"ERROR pod {namespace}/{workload} failed"
+                    + (f": {reason}" if reason else ""),
+                )
+            )
         return found
 
-    def fetch(self, container: Container, since: int, previous: bool = False) -> bytes:
+    def fetch(
+        self, container: Container, since: int, limit: int, previous: bool = False
+    ) -> tuple[bytes, bool]:
+        # Kubernetes ignores fractions of a second, so the start can repeat lines.
         start = datetime.fromtimestamp(since // 10**9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        extra = {"sinceTime": start, "limitBytes": str(MAX_BYTES)}
+        extra = {"sinceTime": start, "limitBytes": str(limit)}
         if previous:
             extra["previous"] = "true"
-        return self._get(container.path, {**dict(container.params), **extra})[0]
+        data, _ = self._get(container.path, {**dict(container.params), **extra}, limit)
+        return data, len(data) >= limit
 
     def tail(self, container: Container) -> bytes:
-        extra = {"tailLines": str(TAIL_LINES), "limitBytes": str(MAX_BYTES * 2)}
-        return self._get(container.path, {**dict(container.params), **extra})[0]
+        limit = MAX_BYTES * 2
+        extra = {"tailLines": str(TAIL_LINES), "limitBytes": str(limit)}
+        return self._get(container.path, {**dict(container.params), **extra}, limit)[0]
 
     def excess_access(self) -> list[str]:
         found = []
@@ -308,14 +345,41 @@ class KubernetesApi(_Api):
         return sorted(rows)[-30:]
 
 
+def _crash(label: str, ended: dict) -> str:
+    """What to report about a container that ended, or nothing if it finished normally."""
+    code, reason = ended.get("exitCode", 0), ended.get("reason") or ""
+    if code == 0 and reason in ("", "Completed"):
+        return ""
+    detail = f" ({reason})" if reason not in ("", "Error") else ""
+    return f"ERROR container {label} exited with code {code}{detail}"
+
+
 @dataclass
 class _Follow:
     reader: LineReader
-    cursor: int
+    cursor: int  # time of the newest line that was read
+    taken: int  # how many lines with exactly that time were read
     restarts: int
     last_data: float
     problem: str = ""
-    saved: int = -1
+    in_previous: bool = False  # still reading the log from before a restart
+    saved: tuple[int, int] | None = None
+
+    def take(self, lines: list[tuple[int, str]]) -> list[str]:
+        """The lines that were not read before. Several can share one time."""
+        start, repeated, new = self.cursor, self.taken, []
+        for stamp, text in lines:
+            if stamp < start:
+                continue
+            if stamp == start and repeated:
+                repeated -= 1
+                continue
+            if stamp > self.cursor:
+                self.cursor, self.taken = stamp, 0
+            if stamp == self.cursor:
+                self.taken += 1
+            new.append(text)
+        return new
 
 
 class ContainerWatcher:
@@ -347,10 +411,8 @@ class ContainerWatcher:
         for container in containers:
             follow = self._following.get(container.name) or self._start(container, now)
             events += self._state_change(container, follow)
-            try:
+            if container.path:
                 events += self._read(container, follow, now)
-            except ContainerError as error:  # e.g. the container has not started yet
-                log.debug("%s: %s", container.name, error)
         for name in self._following.keys() - {c.name for c in containers}:
             if last := self._following.pop(name).reader.flush():
                 events.append(last)
@@ -360,9 +422,10 @@ class ContainerWatcher:
 
     def commit(self) -> None:
         for name, follow in self._following.items():
-            if not follow.reader.pending and follow.cursor != follow.saved:
-                self._store.save_position(name, 0, follow.cursor)
-                follow.saved = follow.cursor
+            position = (follow.taken, follow.cursor)
+            if not follow.reader.pending and position != follow.saved:
+                self._store.save_position(name, *position)
+                follow.saved = position
 
     # For the agent's tools
 
@@ -370,14 +433,18 @@ class ContainerWatcher:
         return self.api.containers()
 
     def lines(self, container: Container) -> list[str]:
+        if not container.path:
+            raise ContainerError("this pod has no log; see container_status")
         return [text for _, text in _split(self.api.tail(container))]
 
     def _start(self, container: Container, now: float) -> _Follow:
         saved = self._store.position(container.name)
         # Skip history on the first run; read containers that appear later in full.
-        cursor = saved[1] if saved else (time.time_ns() if self._first_list else 0)
+        taken, cursor = saved or (0, time.time_ns() if self._first_list else 0)
+        if saved and not taken:  # by a version that did not count, so the line itself was read
+            cursor += 1
         reader = self._new_reader(container.name, container.identity)
-        follow = _Follow(reader, cursor, container.restarts, now)
+        follow = _Follow(reader, cursor, taken, container.restarts, now)
         if self._first_list and not container.ongoing:
             follow.problem = container.problem  # it may have happened long ago
         self._following[container.name] = follow
@@ -398,21 +465,44 @@ class ContainerWatcher:
         if container.restarts > follow.restarts:
             # The log starts over after a restart, so the crash is in the previous one.
             follow.restarts = container.restarts
-            try:
-                lines += _split(self.api.fetch(container, follow.cursor, previous=True))
-            except ContainerError as error:
-                log.debug("%s: no previous log: %s", container.name, error)
-        lines += _split(self.api.fetch(container, follow.cursor))
-        events, start = [], follow.cursor
-        for stamp, text in lines:
-            if stamp <= start:
-                continue
-            follow.cursor = max(follow.cursor, stamp)
+            follow.in_previous = True
+        if follow.in_previous:
+            lines, follow.in_previous = self._fetch_new(container, follow, previous=True)
+        if not follow.in_previous:
+            lines += self._fetch_new(container, follow)[0]
+        events = [follow.reader.feed(text) for text in lines]
+        if lines:
             follow.last_data = now
-            events.append(follow.reader.feed(text))
         if now - follow.last_data >= SETTLE_SECONDS:
             events.append(follow.reader.flush())
         return [event for event in events if event]
+
+    def _fetch_new(
+        self, container: Container, follow: _Follow, previous: bool = False
+    ) -> tuple[list[str], bool]:
+        """The new lines, and whether there is more to get at the next poll."""
+        lines, size, limit = [], 0, MAX_BYTES
+        while size < MAX_BURST:
+            try:
+                data, cut = self.api.fetch(container, follow.cursor, limit, previous)
+            except ContainerError as error:  # e.g. the container has not started yet
+                again = isinstance(error, Unreachable)
+                log.log(
+                    logging.WARNING if again else logging.DEBUG, "%s: %s", container.name, error
+                )
+                return lines, again
+            new = follow.take(_split(data))
+            lines += new
+            if not cut:
+                return lines, False
+            size += limit
+            if not new:  # all of it was read before, so ask for more of the same second
+                limit *= 2
+        if not lines:
+            newest = max([follow.cursor, *(stamp for stamp, _ in _split(data + b"\n"))])
+            follow.cursor, follow.taken = (newest // 10**9 + 1) * 10**9, 0
+            log.warning("%s logs too much at once; some lines were skipped", container.name)
+        return lines, True
 
 
 def _split(data: bytes) -> list[tuple[int, str]]:

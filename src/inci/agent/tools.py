@@ -4,11 +4,14 @@ Paths are checked against the configured logs and source directory after resolvi
 symlinks. This is a second layer: the OS user Inci runs as must also be read-only.
 """
 
+import json
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Sequence
+import sys
+import time
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +26,9 @@ from ..sources import Container, ContainerError, ContainerWatcher, KubernetesApi
 MAX_OUTPUT = 12_000
 MAX_SCAN = 5_000_000
 MAX_SOURCE_FILE = 1_000_000
+MAX_MATCHES = 60
+SEARCH_SECONDS = 20  # for one search of the source
+REGEX_SECONDS = 5  # for one batch of lines
 SENSITIVE = re.compile(
     r"^\.|secret|credential|password|\.(pem|key|p12|pfx|jks|db|sqlite3?|env)$|^id_(rsa|ed25519|ecdsa)",
     re.I,
@@ -33,9 +39,77 @@ _GIT_EXCLUDES = [
     for p in (".*", "*secret*", "*credential*", "*password*", "*.pem", "*.key", "*.env")
 ]
 
+# Python cannot interrupt a regular expression, and a bad one can run for hours while blocking
+# every thread. The model may have been talked into one by a log line, so they run in a process
+# that can be killed.
+_MATCHER = """
+import json, re, sys
+pattern, lines = json.load(sys.stdin)
+search = re.compile(pattern, re.I).search
+json.dump([number for number, line in enumerate(lines) if search(line)], sys.stdout)
+"""
+
 
 class ToolError(Exception):
     """A message the model can act on."""
+
+
+def _matching(lines: list[str], text: str, regex: bool) -> list[int]:
+    """Indexes of the lines that contain the text or match the regular expression."""
+    if not regex:
+        text = text.lower()
+        return [index for index, line in enumerate(lines) if text in line.lower()]
+    try:
+        re.compile(text, re.I)
+    except (re.error, OverflowError, RecursionError) as error:
+        raise ToolError(f"invalid regular expression: {error}") from None
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _MATCHER],
+            input=json.dumps([text, lines]).encode(),
+            capture_output=True,
+            timeout=REGEX_SECONDS,
+            env={},
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise ToolError("that regular expression is too slow; use a simpler one") from None
+    return json.loads(result.stdout)
+
+
+_GLOB_PART = re.compile(r"(?:\*\*/)+|\*+|\?|\{[^{}]*\}|[^*?{]+|\{")
+
+
+def _glob(pattern: str) -> re.Pattern[str]:
+    """`*` stays inside one folder, `**` does not, and `{a,b}` means either."""
+
+    def convert(part: re.Match) -> str:
+        piece = part[0]
+        if piece.endswith("*/"):
+            return "(?:.*/)?"
+        if piece[0] == "*":
+            return "[^/]*" if piece == "*" else ".*"
+        if piece == "?":
+            return "[^/]"
+        if piece[0] == "{" and len(piece) > 1:
+            return f"(?:{'|'.join(_glob(item).pattern for item in piece[1:-1].split(','))})"
+        return re.escape(piece)
+
+    return re.compile(_GLOB_PART.sub(convert, pattern))
+
+
+def _fit(rows: list[str], total: int, kind: str) -> str:
+    """As many rows as one answer can hold. Says so first if that is not all of them."""
+    shown, size = [], 200  # room for the note
+    for row in rows:
+        size += len(row) + 1
+        if size > MAX_OUTPUT:
+            break
+        shown.append(row)
+    if len(shown) < total:
+        note = f"[{total} {kind}, only {len(shown)} shown; narrow it with directory or glob]"
+        shown.insert(0, note)
+    return "\n".join(shown)
 
 
 @dataclass(frozen=True)
@@ -48,6 +122,9 @@ class Tool:
     @property
     def schema(self) -> dict:
         return clean_schema(self.args)
+
+
+_REGEX = "Treat the text as a Python regular expression"
 
 
 class NoArgs(BaseModel):
@@ -64,11 +141,23 @@ class ReadLog(BaseModel):
 
 class SearchLog(BaseModel):
     path: str = Field(description="A path returned by list_logs")
-    text: str = Field(min_length=2, description="Plain text to find, ignoring case")
+    text: str = Field(min_length=2, description="Text to find, ignoring case")
+    regex: bool = Field(False, description=_REGEX)
 
 
-class SearchSource(BaseModel):
-    text: str = Field(min_length=2, description="Plain text to find, ignoring case")
+class ListSource(BaseModel):
+    directory: str = Field("", description="Only this folder, relative to the source directory")
+    glob: str = Field(
+        "",
+        max_length=200,
+        description="Only files like this, e.g. *.py for any folder, or src/**/*.{ts,tsx} for "
+        "paths relative to the source directory",
+    )
+
+
+class SearchSource(ListSource):
+    text: str = Field(min_length=2, description="Text to find, ignoring case")
+    regex: bool = Field(False, description=_REGEX)
 
 
 class ReadSource(BaseModel):
@@ -108,7 +197,7 @@ class Toolbox:
             Tool("read_log", "Read part of a log.", ReadLog, self._read_log),
             Tool(
                 "search_log",
-                "Find the most recent log lines containing some text.",
+                "Find the most recent log lines containing some text or matching a pattern.",
                 SearchLog,
                 self._search_log,
             ),
@@ -121,10 +210,13 @@ class Toolbox:
         ]
         if self._source:
             tools += [
-                Tool("list_source", "List the app's source files.", NoArgs, self._list_source),
+                Tool("list_source", "List the app's source files.", ListSource, self._list_source),
                 Tool("read_source", "Read part of a source file.", ReadSource, self._read_source),
                 Tool(
-                    "search_source", "Find text in the source.", SearchSource, self._search_source
+                    "search_source",
+                    "Find text or a pattern in the source.",
+                    SearchSource,
+                    self._search_source,
                 ),
             ]
             if (self._source / ".git").exists():
@@ -201,7 +293,7 @@ class Toolbox:
             stat = os.stat(path)
             modified = datetime.fromtimestamp(stat.st_mtime).isoformat(" ", "seconds")
             rows.append(f"{path}  {stat.st_size} bytes  modified {modified}")
-        rows += [f"{c.name}  {c.status}" for _, c in self._find_containers()]
+        rows += [f"{c.name}  {c.status}" for _, c in self._find_containers() if c.path]
         return "\n".join(rows)
 
     def _read_log(self, path: str, around: str, lines: int) -> str:
@@ -214,33 +306,48 @@ class Toolbox:
                 return "\n".join(content[start : start + lines])
         raise ToolError("text not found in the recent part of this log")
 
-    def _search_log(self, path: str, text: str) -> str:
-        matches = [line for line in self._log_lines(path) if text.lower() in line.lower()]
-        shown = "\n".join(line[:500] for line in matches[-40:])
+    def _search_log(self, path: str, text: str, regex: bool) -> str:
+        lines = self._log_lines(path)
+        matches = _matching(lines, text, regex)
+        shown = "\n".join(lines[index][:500] for index in matches[-40:])
         return f"{len(matches)} matching lines, newest last:\n{shown}"
 
     # Source
 
-    def _source_file(self, relative: str) -> Path:
-        path = (self._source / relative).resolve()
+    def _source_path(self, relative: str) -> Path:
+        try:
+            path = (self._source / relative).resolve()
+        except ValueError:  # a null byte
+            raise ToolError("not a valid path") from None
         if not path.is_relative_to(self._source):
             raise ToolError("path is outside the source directory")
         if any(SENSITIVE.search(part) for part in path.relative_to(self._source).parts):
-            raise ToolError("this file may hold secrets and is not readable")
+            raise ToolError("this path may hold secrets and is not readable")
+        return path
+
+    def _source_file(self, relative: str) -> Path:
+        path = self._source_path(relative)
         if not path.is_file():
             raise ToolError("no such file; use list_source")
         if path.stat().st_size > MAX_SOURCE_FILE:
             raise ToolError("file is too large")
         return path
 
-    def _source_files(self) -> list[str]:
+    def _source_files(self, directory: str, glob: str) -> list[str]:
+        start = self._source_path(directory)
+        if not start.is_dir():
+            raise ToolError("no such directory; use list_source")
+        wanted = _glob(glob.removeprefix("./"))
         files = []
-        for folder, dirs, names in os.walk(self._source):
+        for folder, dirs, names in os.walk(start):
             dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not SENSITIVE.search(d))
             relative = Path(folder).relative_to(self._source)
-            files += [str(relative / n) for n in sorted(names) if not SENSITIVE.search(n)]
-            if len(files) > 2000:
-                break
+            for name in sorted(names):
+                path = str(relative / name)
+                if SENSITIVE.search(name):
+                    continue
+                if not glob or wanted.fullmatch(path if "/" in glob else name):
+                    files.append(path)
         return files
 
     def _read_text(self, relative: str) -> list[str]:
@@ -249,26 +356,43 @@ class Toolbox:
             raise ToolError("binary file")
         return data.decode("utf-8", "replace").splitlines()
 
-    def _list_source(self) -> str:
-        return "\n".join(self._source_files())
+    def _list_source(self, directory: str, glob: str) -> str:
+        files = self._source_files(directory, glob)
+        return _fit(files, len(files), "files") or "no files"
 
     def _read_source(self, path: str, start_line: int, lines: int) -> str:
         content = self._read_text(path)[start_line - 1 : start_line - 1 + lines]
         return "\n".join(f"{n}: {line}" for n, line in enumerate(content, start_line))
 
-    def _search_source(self, text: str) -> str:
-        matches = []
-        for file in self._source_files():
+    def _batches(self, files: list[str]) -> Iterator[tuple[int, list[str], list[str]]]:
+        """Lines of many files at once: (files read so far, where each line is, the lines)."""
+        places, lines, size = [], [], 0
+        for done, file in enumerate(files, 1):
             try:
                 content = self._read_text(file)
             except (ToolError, OSError):
-                continue
-            for number, line in enumerate(content, 1):
-                if text.lower() in line.lower():
-                    matches.append(f"{file}:{number}: {line.strip()[:300]}")
-                    if len(matches) == 60:
-                        return "\n".join([*matches, "[more matches not shown]"])
-        return "\n".join(matches) or "no matches"
+                content = []
+            places += [f"{file}:{number}" for number in range(1, len(content) + 1)]
+            lines += content
+            size += sum(map(len, content))
+            if size > MAX_SCAN or done == len(files):
+                yield done, places, lines
+                places, lines, size = [], [], 0
+
+    def _search_source(self, text: str, regex: bool, directory: str, glob: str) -> str:
+        files = self._source_files(directory, glob)
+        shown, total, note = [], 0, ""
+        deadline = time.monotonic() + SEARCH_SECONDS
+        for done, places, lines in self._batches(files):
+            matches = _matching(lines, text, regex)
+            total += len(matches)
+            for index in matches[: MAX_MATCHES - len(shown)]:
+                shown.append(f"{places[index]}: {lines[index].strip()[:300]}")
+            if done < len(files) and time.monotonic() > deadline:
+                note = f"[out of time: only {done} of {len(files)} files searched; "
+                note += "narrow it with directory or glob]\n"
+                break
+        return note + (_fit(shown, total, "matches") or "no matches")
 
     def _git(self, *args: str) -> str:
         # A repository's own config can name programs to run, so switch those hooks off.

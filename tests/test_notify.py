@@ -83,6 +83,27 @@ def test_failure_does_not_leak_webhook(incident, make_settings):
     assert "404" in str(error.value) and "private-part" not in str(error.value)
 
 
+@pytest.mark.parametrize(
+    "status,permanent",
+    [(400, True), (401, True), (404, True), (429, False), (500, False), (503, False)],
+)
+def test_knows_which_failures_are_permanent(make_settings, status, permanent):
+    target, _ = notifier(make_settings, status)
+    with pytest.raises(NotifyError) as error:
+        target.send_pull(1, "https://pull/1")
+    assert error.value.permanent is permanent
+
+
+def test_an_unreachable_discord_is_not_permanent(make_settings):
+    def refuse(request):
+        raise httpx2.ConnectError("refused")
+
+    client = httpx2.Client(transport=httpx2.MockTransport(refuse))
+    with pytest.raises(NotifyError) as error:
+        Notifier(make_settings(discord_webhook_url=URL), Redactor(), client).send_test()
+    assert error.value.permanent is False
+
+
 def test_prints_without_webhook(incident, make_settings, capsys):
     Notifier(make_settings(), Redactor()).send(incident({"report": REPORT}))
     assert "Run the migration." in capsys.readouterr().out

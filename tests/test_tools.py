@@ -2,6 +2,7 @@ import subprocess
 
 import pytest
 
+from inci.agent import tools
 from inci.agent.tools import MAX_OUTPUT, Toolbox
 from inci.redact import Redactor
 
@@ -91,3 +92,93 @@ def test_output_is_bounded(tmp_path, make_settings):
     box = Toolbox(make_settings(), lambda: [str(log)], Redactor())
     assert len(box.run("read_log", {"path": str(log)})[0]) < MAX_OUTPUT + 100
     assert "disk /" in box.run("system_status", {})[0]
+
+
+@pytest.fixture
+def tree(app, box):
+    for path in ("api/a.py", "api/v1/b.py", "web/c.ts", "web/d.tsx", "web/[id].ts", "dist/e.py"):
+        file = app / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(f"name = '{path}'\n")
+    return box
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ({}, "main.py api/a.py api/v1/b.py web/[id].ts web/c.ts web/d.tsx"),
+        ({"directory": "api"}, "api/a.py api/v1/b.py"),
+        ({"directory": "./api/v1/"}, "api/v1/b.py"),
+        ({"glob": "*.py"}, "main.py api/a.py api/v1/b.py"),
+        ({"glob": "**/*.py"}, "main.py api/a.py api/v1/b.py"),
+        ({"glob": "api/*.py"}, "api/a.py"),
+        ({"glob": "api/**"}, "api/a.py api/v1/b.py"),
+        ({"glob": "web/**/*.{ts,tsx}"}, "web/[id].ts web/c.ts web/d.tsx"),
+        ({"glob": "?.ts"}, "web/c.ts"),
+        ({"glob": "[id].ts"}, "web/[id].ts"),
+        ({"directory": "web", "glob": "*.py"}, "no files"),
+    ],
+)
+def test_source_filters(tree, args, expected):
+    output, failed = tree.run("list_source", args)
+    assert not failed and set(output.splitlines()) - {"link.txt"} == (
+        {expected} if expected == "no files" else set(expected.split())
+    )
+
+
+def test_search_uses_the_filters(tree):
+    assert tree.run("search_source", {"text": "name", "directory": "api", "glob": "a.*"}) == (
+        "api/a.py:1: name = 'api/a.py'",
+        False,
+    )
+
+
+@pytest.mark.parametrize("tool", ["list_source", "search_source"])
+@pytest.mark.parametrize("directory", ["..", "/etc", ".git", "secrets", "missing", "main.py", "\0"])
+def test_refuses_unsafe_directories(tree, app, tool, directory):
+    (app / ".git").mkdir()
+    (app / "secrets").mkdir()
+    text = {"text": "name"} if tool == "search_source" else {}
+    assert tree.run(tool, {"directory": directory, **text})[1]
+
+
+def test_large_trees_are_complete_or_say_so(app, box):
+    folder = app / "many"
+    folder.mkdir()
+    for number in range(2500):
+        (folder / f"f{number:04}.py").write_text("x = 1\n")
+    (app / "zoo").mkdir()
+    (app / "zoo" / "last.py").write_text("needle = 1\n")
+    listing, _ = box.run("list_source", {})
+    assert listing.startswith("[2503 files, only ") and len(listing) <= MAX_OUTPUT
+    assert box.run("list_source", {"directory": "zoo"})[0] == "zoo/last.py"
+    assert box.run("search_source", {"text": "needle"})[0] == "zoo/last.py:1: needle = 1"
+    found, _ = box.run("search_source", {"text": "x = 1"})
+    assert found.startswith("[2500 matches, only 60 shown;")
+
+
+def test_a_search_that_runs_out_of_time_says_so(tree, monkeypatch):
+    monkeypatch.setattr(tools, "SEARCH_SECONDS", -1)
+    monkeypatch.setattr(tools, "MAX_SCAN", 1)
+    # The first file is an unreadable link, so the second one ends the batch.
+    assert "only 2 of 7 files searched" in tree.run("search_source", {"text": "nothing"})[0]
+
+
+def test_regular_expressions(box, tmp_path):
+    log = {"path": str(tmp_path / "app.log")}
+    output, failed = box.run("search_log", {**log, "text": r"^LINE 49[89]$", "regex": True})
+    assert not failed and output.splitlines()[1:] == ["line 498", "line 499"]
+    assert box.run("search_log", {**log, "text": "line 49."})[0].startswith("0 matching")
+    found = box.run("search_source", {"text": r"port\s*=\s*\d+", "regex": True})
+    assert found == ("main.py:2: PORT = 80", False)
+    for name, args in (("search_log", log), ("search_source", {})):
+        output, failed = box.run(name, {**args, "text": "(oops", "regex": True})
+        assert failed and "invalid regular expression" in output
+
+
+def test_a_runaway_regular_expression_is_stopped(box, tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "REGEX_SECONDS", 0.5)
+    (tmp_path / "app.log").write_text("a" * 60 + "!\n")
+    args = {"path": str(tmp_path / "app.log"), "text": "(a+)+$", "regex": True}
+    output, failed = box.run("search_log", args)
+    assert failed and "too slow" in output

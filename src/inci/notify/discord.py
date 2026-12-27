@@ -13,7 +13,11 @@ _COLORS = {"high": 0xD83A34, "medium": 0xE08A1E, "low": 0x7A7F87}
 
 
 class NotifyError(Exception):
-    pass
+    """`permanent` means that sending the same thing again cannot work."""
+
+    def __init__(self, message: str, permanent: bool = False):
+        super().__init__(message)
+        self.permanent = permanent
 
 
 def _clip(text: str, limit: int) -> str:
@@ -149,8 +153,11 @@ class Notifier:
             response = self._client.post(url, json=payload)
         except httpx2.HTTPError as error:
             raise NotifyError(f"Discord unreachable: {type(error).__name__}") from None
-        if response.status_code >= 300:
-            raise NotifyError(f"Discord returned HTTP {response.status_code}")
+        status = response.status_code
+        if status >= 300:
+            # A deleted webhook or a refused message stays that way; a rate limit (429) does not.
+            permanent = 400 <= status < 500 and status != 429
+            raise NotifyError(f"Discord returned HTTP {status}", permanent)
         try:
             message = response.json()
             return str(message["channel_id"]), str(message["id"])

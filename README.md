@@ -99,7 +99,8 @@ their folder:
 - **Draft pull requests.** Once you connect a repository, Inci opens a draft with a small fix
   when it is sure of the cause and code can solve it. Nothing is merged without you. Prefer to
   approve first? Set `INCI_AUTO_PR=off` and run `inci pr 12`.
-- **Discord alerts**, retried until delivered, even after a restart.
+- **Discord alerts**, retried for about a day if Discord is down, even after a restart. If the
+  webhook is wrong, Inci says so in its own log and `inci incidents` lists the alert as `unsent`.
 - **Still alerts without a diagnosis** if the model is down or the daily limit is reached.
 - **A backup model** takes over when the main one is overloaded, slow or out of quota.
 - **Claude or Gemini**, switched with one line in `.env`.
@@ -200,7 +201,8 @@ Results are not published yet.
 - In `agent` mode, an error waits for the next reading. Use `both` for instant alerts.
 - Container logs are checked every 5 seconds. A pod that is deleted between two checks can take
   its last lines with it.
-- One investigation runs at a time. It is cut off after about 5 minutes for each model.
+- One investigation runs at a time, while the logs are still being watched. It is cut off after
+  about 5 minutes for each model.
 - An error that keeps repeating stays one incident until it has been quiet for an hour
   (`INCI_QUIET_MINUTES`), so you are not reminded about it.
 - Alerts go to Discord only.
