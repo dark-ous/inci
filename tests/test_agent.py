@@ -1,11 +1,11 @@
 import pytest
 
-from inci.agent import SUBMIT, investigate, tool_specs
-from inci.detector import make_event
+from inci.agent.investigate import SUBMIT, investigate, tool_specs
+from inci.agent.tools import Toolbox
 from inci.llm import LLMError, ToolCall, Turn
 from inci.redact import Redactor
+from inci.sources.detector import make_event
 from inci.store import Store
-from inci.tools import Toolbox
 
 
 def report(**changes):
@@ -117,6 +117,6 @@ def test_schemas_use_only_portable_keywords(run):
 
 
 def test_gives_up_when_it_takes_too_long(run, monkeypatch):
-    monkeypatch.setattr("inci.agent.MAX_SECONDS", -1)
+    monkeypatch.setattr("inci.agent.investigate.MAX_SECONDS", -1)
     with pytest.raises(LLMError, match="seconds"):
         run(Script([report()]))

@@ -7,8 +7,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .detector import ErrorEvent
+if TYPE_CHECKING:  # sources imports this module, so a real import would be circular
+    from .sources import ErrorEvent
 
 _SELECT = (
     "SELECT incidents.*, feedback.verdict, feedback.note, "
@@ -131,7 +133,7 @@ class Store:
 
     # Incidents
 
-    def record(self, event: ErrorEvent, quiet_seconds: float) -> tuple[int, bool]:
+    def record(self, event: "ErrorEvent", quiet_seconds: float) -> tuple[int, bool]:
         """Count a repeat, or open a new incident. Returns (id, is_new)."""
         now = self._clock()
         row = self._db.execute(

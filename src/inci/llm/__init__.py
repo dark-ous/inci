@@ -1,9 +1,18 @@
 """One small interface over the supported LLM providers."""
 
 from ..config import Settings
-from .base import LLMError, Session, ToolCall, ToolResult, ToolSpec, Turn
+from .base import LLMError, Session, ToolCall, ToolResult, ToolSpec, Turn, clean_schema
 
-__all__ = ["LLMError", "Session", "ToolCall", "ToolResult", "ToolSpec", "Turn", "start_session"]
+__all__ = [
+    "LLMError",
+    "Session",
+    "ToolCall",
+    "ToolResult",
+    "ToolSpec",
+    "Turn",
+    "clean_schema",
+    "start_session",
+]
 
 
 def start_session(

@@ -1,8 +1,8 @@
 import pytest
 
+from inci.agent.scan import MAX_CHARS, LineBuffer, SeenLine, scan
 from inci.llm import LLMError, ToolCall, Turn
 from inci.redact import Redactor
-from inci.scan import MAX_CHARS, LineBuffer, SeenLine, scan
 from inci.store import Store
 
 

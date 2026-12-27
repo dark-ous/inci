@@ -9,11 +9,10 @@ from dataclasses import replace
 
 from pydantic import BaseModel, Field, ValidationError
 
-from .detector import ErrorEvent, make_event, shape_of
-from .llm import LLMError, Session, ToolResult, ToolSpec
-from .redact import Redactor
-from .store import SeenLine
-from .tools import clean_schema
+from ..llm import LLMError, Session, ToolResult, ToolSpec, clean_schema
+from ..redact import Redactor
+from ..sources import ErrorEvent, make_event, shape_of
+from ..store import SeenLine
 
 MAX_CHARS = 60_000
 MAX_LINE = 400

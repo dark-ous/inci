@@ -18,9 +18,9 @@ from urllib.parse import quote
 
 import httpx2
 
-from .config import Settings
+from ..config import Settings
+from ..store import Store
 from .detector import ErrorEvent, LineReader, make_event
-from .store import Store
 
 log = logging.getLogger(__name__)
 

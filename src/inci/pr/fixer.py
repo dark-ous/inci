@@ -12,11 +12,11 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, Field, ValidationError
 
+from ..agent import SENSITIVE, Toolbox
+from ..llm import LLMError, Session, ToolResult, ToolSpec, clean_schema
+from ..redact import MASK, Redactor
+from ..store import Incident
 from .github import File, GitHub, GitHubError
-from .llm import LLMError, Session, ToolResult, ToolSpec
-from .redact import MASK, Redactor
-from .store import Incident
-from .tools import SENSITIVE, Toolbox, clean_schema
 
 MAX_FILES = 5
 MAX_CHANGED_LINES = 200

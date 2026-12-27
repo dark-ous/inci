@@ -1,6 +1,6 @@
 import pytest
 
-from inci.detector import make_event
+from inci.sources.detector import make_event
 from inci.store import Store
 
 

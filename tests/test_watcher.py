@@ -2,8 +2,8 @@ import os
 
 import pytest
 
+from inci.sources.files import Watcher
 from inci.store import Store
-from inci.watcher import Watcher
 
 
 @pytest.fixture

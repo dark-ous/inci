@@ -2,8 +2,8 @@ import subprocess
 
 import pytest
 
+from inci.agent.tools import MAX_OUTPUT, Toolbox
 from inci.redact import Redactor
-from inci.tools import MAX_OUTPUT, Toolbox
 
 
 @pytest.fixture

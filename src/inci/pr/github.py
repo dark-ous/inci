@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 import httpx2
 
-from .config import Settings
+from ..config import Settings
 
 MAX_FILE = 500_000
 

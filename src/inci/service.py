@@ -10,30 +10,39 @@ from typing import TypeVar
 
 import httpx2
 
-from .agent import SUBMIT, SYSTEM, Diagnosis, Ignored, investigate, tool_specs
+from .agent import (
+    REPORT,
+    SCAN_SYSTEM,
+    SUBMIT,
+    SYSTEM,
+    Diagnosis,
+    Ignored,
+    LineBuffer,
+    Rules,
+    Toolbox,
+    tool_specs,
+    with_rules,
+)
+from .agent.investigate import investigate
+from .agent.scan import scan
 from .config import Settings
-from .containers import container_watchers
-from .detector import ErrorEvent, LineReader
-from .feedback import Reactions
-from .fixer import (
+from .llm import LLMError, Session, start_session
+from .notify import Notifier, NotifyError, Reactions
+from .pr import (
     DECLINE,
     FIX_SYSTEM,
     PROPOSE,
     Change,
     Declined,
+    GitHub,
+    GitHubError,
     propose,
     pull_text,
     worth_drafting,
 )
-from .github import GitHub, GitHubError
-from .llm import LLMError, Session, start_session
-from .notify import Notifier, NotifyError
 from .redact import Redactor
-from .rules import Rules, with_rules
-from .scan import REPORT, SCAN_SYSTEM, LineBuffer, scan
+from .sources import ErrorEvent, LineReader, Watcher, container_watchers
 from .store import Incident, Store
-from .tools import Toolbox
-from .watcher import Watcher
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")

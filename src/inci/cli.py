@@ -11,18 +11,14 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from .agent import Ignored
+from .agent import Ignored, RulesError, read_rules
 from .config import Settings
-from .containers import ContainerError
-from .detector import Detector
-from .feedback import FeedbackError, Reactions, stats
-from .fixer import Declined, printable, pull_text
-from .github import GitHub, GitHubError
 from .llm import LLMError, start_session
-from .notify import Notifier, NotifyError, render_text
+from .notify import FeedbackError, Notifier, NotifyError, Reactions, render_text, stats
+from .pr import Declined, GitHub, GitHubError, printable, pull_text
 from .redact import Redactor
-from .rules import RulesError, read_rules
 from .service import Service, result_of
+from .sources import ContainerError, Detector
 from .store import Store
 
 

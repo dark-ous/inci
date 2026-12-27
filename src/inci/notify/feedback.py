@@ -6,8 +6,8 @@ from collections import Counter
 
 import httpx2
 
-from .config import Settings
-from .store import Store
+from ..config import Settings
+from ..store import Store
 
 log = logging.getLogger(__name__)
 

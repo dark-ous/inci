@@ -1,11 +1,11 @@
 import httpx2
 import pytest
 
-from inci.agent import _briefing
-from inci.detector import make_event
-from inci.feedback import POLL_SECONDS, Reactions, stats, verdict_of
-from inci.notify import Notifier
+from inci.agent.investigate import _briefing
+from inci.notify.discord import Notifier
+from inci.notify.feedback import POLL_SECONDS, Reactions, stats, verdict_of
 from inci.redact import Redactor
+from inci.sources.detector import make_event
 from inci.store import Store
 
 REPORT = {

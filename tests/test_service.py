@@ -1,7 +1,7 @@
 import pytest
 
 from inci.llm import LLMError, ToolCall, Turn
-from inci.notify import NotifyError
+from inci.notify.discord import NotifyError
 from inci.service import Service
 from inci.store import Store
 
@@ -60,7 +60,7 @@ class Model:
 
 @pytest.fixture
 def world(tmp_path, make_settings, monkeypatch):
-    monkeypatch.setattr("inci.watcher.SETTLE_SECONDS", 0)
+    monkeypatch.setattr("inci.sources.files.SETTLE_SECONDS", 0)
     path = tmp_path / "app.log"
     path.touch()
 

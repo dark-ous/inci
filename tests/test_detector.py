@@ -1,4 +1,4 @@
-from inci.detector import Detector
+from inci.sources.detector import Detector
 
 TRACE = """2026-01-01 10:00:00 ERROR shop: GET /orders/{n} failed
 Traceback (most recent call last):

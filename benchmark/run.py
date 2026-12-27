@@ -14,10 +14,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
-from inci.agent import Report
+from inci.agent.investigate import Report
 from inci.cli import load_settings
-from inci.detector import Detector, ErrorEvent
 from inci.service import Service, result_of
+from inci.sources.detector import Detector, ErrorEvent
 from inci.store import Store
 
 from .cases import CASES, Case, build

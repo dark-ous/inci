@@ -15,9 +15,10 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, ValidationError
 
-from .config import Settings
-from .containers import Container, ContainerError, ContainerWatcher, KubernetesApi
-from .redact import Redactor
+from ..config import Settings
+from ..llm import clean_schema
+from ..redact import Redactor
+from ..sources import Container, ContainerError, ContainerWatcher, KubernetesApi
 
 MAX_OUTPUT = 12_000
 MAX_SCAN = 5_000_000
@@ -47,29 +48,6 @@ class Tool:
     @property
     def schema(self) -> dict:
         return clean_schema(self.args)
-
-
-def clean_schema(model: type[BaseModel]) -> dict:
-    """JSON Schema limited to the keywords both providers accept."""
-    root = model.model_json_schema()
-    definitions = root.pop("$defs", {})
-
-    def clean(node):
-        if isinstance(node, list):
-            return [clean(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        if "$ref" in node:
-            return clean(definitions[node["$ref"].rsplit("/", 1)[-1]])
-        out = {}
-        for key, value in node.items():
-            if key == "properties":
-                out[key] = {name: clean(child) for name, child in value.items()}
-            elif key in ("type", "description", "enum", "items", "required"):
-                out[key] = clean(value)
-        return out
-
-    return {"properties": {}, **clean(root)}
 
 
 class NoArgs(BaseModel):

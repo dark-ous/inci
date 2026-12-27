@@ -5,14 +5,14 @@ import httpx2
 import pytest
 
 from inci import cli
-from inci.detector import make_event
-from inci.fixer import Declined, Edit, Fix, check_fix, printable, propose, pull_text
-from inci.github import GitHub, GitHubError
+from inci.agent.tools import Toolbox
 from inci.llm import LLMError, ToolCall, Turn
+from inci.pr.fixer import Declined, Edit, Fix, check_fix, printable, propose, pull_text
+from inci.pr.github import GitHub, GitHubError
 from inci.redact import Redactor
 from inci.service import Service
+from inci.sources.detector import make_event
 from inci.store import Store
-from inci.tools import Toolbox
 
 CODE = "def average(total, count):\n    return total / count\n"
 REPORT = {

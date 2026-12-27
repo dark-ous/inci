@@ -9,3 +9,4 @@ dist/
 *.db-*
 *.log
 /runs/
+benchmark/shop/invoices/

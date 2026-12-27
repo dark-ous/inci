@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
+from inci.agent.rules import MAX_CHARS, Rules, RulesError, find_rule, read_rules
 from inci.redact import Redactor
-from inci.rules import MAX_CHARS, Rules, RulesError, find_rule, read_rules
 
 
 def test_example_is_valid():

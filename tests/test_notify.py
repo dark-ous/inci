@@ -3,9 +3,9 @@ import json
 import httpx2
 import pytest
 
-from inci.detector import make_event
-from inci.notify import Notifier, NotifyError, discord_payload
+from inci.notify.discord import Notifier, NotifyError, discord_payload
 from inci.redact import Redactor
+from inci.sources.detector import make_event
 from inci.store import Store
 
 URL = "https://discord.example/hook/private-part"

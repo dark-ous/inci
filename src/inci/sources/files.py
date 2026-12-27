@@ -7,8 +7,8 @@ import time
 from collections.abc import Callable
 from typing import BinaryIO
 
+from ..store import Store
 from .detector import ErrorEvent, LineReader
-from .store import Store
 
 log = logging.getLogger(__name__)
 

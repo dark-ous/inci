@@ -2,7 +2,7 @@ import pytest
 
 from benchmark.cases import CASES, INJECTION, build
 from benchmark.run import first_error, grade
-from inci.agent import Report
+from inci.agent.investigate import Report
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)

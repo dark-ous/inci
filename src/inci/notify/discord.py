@@ -5,9 +5,9 @@ from datetime import UTC, datetime
 
 import httpx2
 
-from .config import Settings
-from .redact import Redactor
-from .store import Incident
+from ..config import Settings
+from ..redact import Redactor
+from ..store import Incident
 
 _COLORS = {"high": 0xD83A34, "medium": 0xE08A1E, "low": 0x7A7F87}
 

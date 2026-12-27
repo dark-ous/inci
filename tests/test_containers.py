@@ -4,11 +4,11 @@ import httpx2
 import pytest
 from pydantic import ValidationError
 
-from inci import containers
-from inci.containers import ContainerWatcher, DockerApi, KubernetesApi, parse_line
+from inci.agent.tools import Toolbox
 from inci.redact import Redactor
+from inci.sources import containers
+from inci.sources.containers import ContainerWatcher, DockerApi, KubernetesApi, parse_line
 from inci.store import Store
-from inci.tools import Toolbox
 
 ID = "a" * 64
 
