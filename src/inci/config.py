@@ -82,6 +82,10 @@ class Settings(BaseSettings):
     max_investigations_per_day: int = Field(
         20, ge=0, validation_alias="INCI_MAX_INVESTIGATIONS_PER_DAY"
     )
+    # US dollars, estimated from the price list. 0 means no limit.
+    max_cost_per_day: float = Field(
+        0.0, ge=0, allow_inf_nan=False, validation_alias="INCI_MAX_COST_PER_DAY"
+    )
     max_steps: int = Field(12, ge=2, le=50, validation_alias="INCI_MAX_STEPS")
     quiet_minutes: int = Field(60, ge=1, validation_alias="INCI_QUIET_MINUTES")
     storm_seconds: float = Field(60, ge=0, validation_alias="INCI_STORM_SECONDS")

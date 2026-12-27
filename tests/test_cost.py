@@ -49,7 +49,12 @@ def test_names_are_normalized(name, expected):
 
 def test_a_variant_does_not_get_the_price_of_its_base():
     assert estimate_cost("gemini-3.8-flash-tts", 1) is None
-    assert estimate_cost("gemini-3.5-flash-lite", 1) is None
+    assert estimate_cost("gemini-3.5-flash-lite-tts", 1) is None
+
+
+def test_flash_lite_is_not_priced_like_flash():
+    tokens = (MILLION, MILLION, 0, MILLION)
+    assert estimate_cost("gemini-3.5-flash-lite", *tokens) == pytest.approx(0.3 + 2.5 + 0.03)
 
 
 def test_long_prompts_count_cached_tokens():
@@ -68,5 +73,5 @@ def test_the_tables_agree():
     assert all(normalize(name) == name for name in PRICES)
     assert all(estimate_cost(name, 1, 1, 1, 1) > 0 for name in PRICES)
     assert all(price.cache_read < price.input < price.output for price in PRICES.values())
-    models = [*DEFAULT_MODELS.values(), BACKUP_MODELS["claude"]]
+    models = [*DEFAULT_MODELS.values(), *BACKUP_MODELS.values()]
     assert all(estimate_cost(model, 1) for model in models)

@@ -75,6 +75,7 @@ class Diagnosis:
     model: str = ""
     cache_creation_tokens: int = 0
     cache_read_tokens: int = 0
+    cost: float | None = None  # US dollars; None if a model has no known price
 
 
 SUBMIT = ToolSpec("submit_report", "Submit the final report.", clean_schema(Report))

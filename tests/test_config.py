@@ -131,3 +131,10 @@ def test_storm_settings(make_settings):
     for bad in ({"storm_seconds": -1}, {"storm_threshold": 0}):
         with pytest.raises(ValidationError):
             make_settings(**bad)
+
+
+@pytest.mark.parametrize("value", [-1, "nan", "inf", "five"])
+def test_the_cost_limit_must_be_an_amount(make_settings, value):
+    assert make_settings().max_cost_per_day == 0
+    with pytest.raises(ValidationError):
+        make_settings(max_cost_per_day=value)

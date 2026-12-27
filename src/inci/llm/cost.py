@@ -4,8 +4,9 @@ Prices are in US dollars per million tokens, for standard requests with text. A 
 listed has no price: None means unknown, never free. Discounts, taxes and free quotas are ignored.
 
 Claude: https://platform.claude.com/docs/en/about-claude/pricing, checked 2026-12-27.
-Gemini: https://ai.google.dev/gemini-api/docs/pricing, Flash 3 and newer as of 2026-12-06. The
-prices of the older 2.5 models and 3.1 Pro come from memory, so check them before relying on them.
+Gemini: https://ai.google.dev/gemini-api/docs/pricing, Flash 3 and newer as of 2026-12-06 and
+3.5 Flash-Lite as of 2026-12-27. The prices of the older 2.5 models and 3.1 Pro come from memory, so
+check them before relying on them.
 """
 
 import re
@@ -59,6 +60,7 @@ PRICES = {
     "claude-haiku-4-5": _claude(1, 5, 0.1),
     "gemini-3.8-flash": _GEMINI_FLASH,
     "gemini-3.6-flash": _GEMINI_FLASH,
+    "gemini-3.5-flash-lite": _gemini(0.3, 2.5, 0.03),
     "gemini-3.1-flash-lite": _gemini(0.25, 1.5, 0.025),
     "gemini-3.1-pro": _gemini(2, 12, 0.2),
     "gemini-3-flash": _gemini(0.5, 3, 0.05),

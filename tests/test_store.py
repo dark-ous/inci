@@ -1,10 +1,11 @@
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from inci.sources.detector import make_event
-from inci.store import Store, next_milestone
+from inci.store import Store, Usage, next_milestone
 
 
 class Clock:
@@ -253,3 +254,76 @@ def test_usage_adds_up(store):
     assert (row.requests, row.unpriced, row.cost) == (2, 1, 0.5)
     tokens = (row.input_tokens, row.output_tokens, row.cache_creation_tokens, row.cache_read_tokens)
     assert tokens == (11, 22, 33, 44)
+
+
+def test_spending_of_today_survives_a_restart_but_not_midnight(store, clock, tmp_path):
+    clock.now = 86_400 * 20_000.0
+    assert store.usage_today() == Usage()
+    store.add_usage("scan", "a", 0.5, 1, 2, 3, 4)
+    store.add_usage("draft", "b", 0.25, 1)
+    store.add_usage("draft", "mystery", None, 10)
+    store.close()
+    store = Store(tmp_path / "t.db", clock)
+    clock.now += 86_399
+    today = store.usage_today()
+    assert (today.cost, today.requests, today.unpriced, today.input_tokens) == (0.75, 3, 1, 12)
+    clock.now += 1
+    assert store.usage_today() == Usage()
+    assert sum(row.cost for row in store.model_usage()) == 0.75
+
+
+def test_read_only_sees_changes_but_makes_none(store, clock, tmp_path):
+    path = tmp_path / "t.db"
+    reader = Store(path, clock, read_only=True)
+    incident_id, _ = store.record(EVENT, 60)
+    assert reader.get(incident_id).signature == "ERROR boom"  # still only in the WAL
+    for change in (
+        lambda: reader.set_sent(incident_id),
+        lambda: reader.add_usage("scan", "a", 1.0),
+        lambda: reader._db.execute("CREATE TABLE x (y)"),
+    ):
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            change()
+    assert store.get(incident_id).state == "new"
+
+
+def test_read_only_needs_a_database(tmp_path):
+    with pytest.raises(sqlite3.OperationalError):
+        Store(tmp_path / "missing.db", read_only=True)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write anywhere")
+def test_read_only_works_in_a_folder_that_cannot_be_written(tmp_path):
+    folder = tmp_path / "backup #1?"  # characters that mean something in a URI
+    folder.mkdir()
+    store = Store(folder / "t.db")
+    store.record(EVENT, 60)
+    store.close()
+    folder.chmod(0o555)
+    try:
+        reader = Store(folder / "t.db", read_only=True)
+        assert len(reader.recent()) == 1
+        reader.close()
+        assert [path.name for path in folder.iterdir()] == ["t.db"]
+    finally:
+        folder.chmod(0o755)
+
+
+def test_find(store, clock):
+    boom, _ = store.record(EVENT, 60)
+    other, _ = store.record(make_event("web.log", ["ERROR 100% of disk_a used"]), 60)
+    store.set_ready(boom, {"report": {"title": "Kaputt", "confidence": "high"}})
+    store.set_feedback(boom, "wrong", "it was the cache")
+
+    def ids(**filters):
+        return [key for key, _ in store.find(**filters)]
+
+    assert ids() == [other, boom]
+    assert ids(state="ready") == ids(confidence="high") == ids(sources=["app.log"]) == [boom]
+    assert ids(confidence="none") == [other] and ids(sources=[]) == []
+    assert ids(text="kaputt") == ids(text="THE CACHE") == [boom]
+    assert ids(text="100%") == ids(text="disk_a") == [other]
+    assert ids(text="1%0") == ids(text="disk-a") == ids(text="' OR 1=1 --") == []
+    assert ids(state="ready", text="disk") == []
+    assert store.verdicts() == [("high", "unknown", "wrong", 1)]

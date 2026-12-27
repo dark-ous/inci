@@ -61,6 +61,7 @@ MAX_DELIVERIES = 50  # attempts to reach a channel; with the growing pauses that
 DIGEST_RETRY_SECONDS = 600
 HEARTBEAT_SECONDS = 60
 STOP_SECONDS = 5  # how long a stop waits for an answer from a model
+COST_LIMIT = "daily cost limit reached"
 REST_SECONDS = 600  # how long a model that failed is left alone, if there is a backup
 
 
@@ -71,7 +72,10 @@ class _Stopped(BaseException):
 class _Stoppable:
     """A model session that ends between two turns once Inci is stopping, and counts each one."""
 
-    def __init__(self, session: Session, stop: threading.Event, count: Callable[[Turn], None]):
+    def __init__(
+        self, session: Session, stop: threading.Event, count: Callable[[Turn], float | None]
+    ):
+        self.cost: float | None = 0.0  # None once it includes a request without a known price
         self._session = session
         self._stop = stop
         self._count = count
@@ -83,7 +87,8 @@ class _Stoppable:
     def send(self, text: str = "", results: list[ToolResult] | None = None) -> Turn:
         self._check()
         turn = self._session.send(text, results)
-        self._count(turn)  # paid for, even if nothing comes of it
+        cost = self._count(turn)  # paid for, even if nothing comes of it
+        self.cost = None if self.cost is None or cost is None else self.cost + cost
         self._check()
         return turn
 
@@ -211,20 +216,29 @@ class Service:
                 raise _Stopped
         raise AssertionError("no model")
 
-    def _session(self, kind: str, system: str, tools: list, model: str) -> Session:
+    def _session(self, kind: str, system: str, tools: list, model: str) -> _Stoppable:
         session = self._session_factory(self.settings, system, tools, model)
         return _Stoppable(session, self._stop, partial(self._count, kind, model))
 
-    def _count(self, kind: str, asked: str, turn: Turn) -> None:
+    def _count(self, kind: str, asked: str, turn: Turn) -> float | None:
+        """Record what a request used. Returns its cost, or None if the price is not known."""
         tokens = (
             turn.input_tokens,
             turn.output_tokens,
             turn.cache_creation_tokens,
             turn.cache_read_tokens,
         )
-        if any(tokens):
-            model = turn.model or asked
-            self.store.add_usage(kind, model, estimate_cost(model, *tokens), *tokens)
+        if not any(tokens):
+            return 0.0
+        model = turn.model or asked
+        cost = estimate_cost(model, *tokens)
+        self.store.add_usage(kind, model, cost, *tokens)
+        return cost
+
+    def _over_budget(self) -> bool:
+        """Checked before each piece of work, so one that has started may end above the limit."""
+        limit = self.settings.max_cost_per_day
+        return limit > 0 and self.store.usage_today().cost >= limit
 
     def _watch(self) -> None:
         systemd = [watcher for watcher in (self.journal, self.services) if watcher]
@@ -369,6 +383,9 @@ class Service:
         lines = self.store.unread()
         if not lines:
             return
+        if self._over_budget():
+            log.warning("%s; %d kinds of line are waiting", COST_LIMIT, len(lines))
+            return
         if not self.store.try_use_scan(self.settings.max_scans_per_day):
             log.warning("daily scan limit reached; %d kinds of line are waiting", len(lines))
             return
@@ -400,7 +417,9 @@ class Service:
             found = investigate(
                 session, self.toolbox, self.redact, incident, previous, steps, rules, others
             )
-            return replace(found, model=model) if isinstance(found, Diagnosis) else found
+            if isinstance(found, Ignored):
+                return found
+            return replace(found, model=model, cost=session.cost)
 
         return self._ask(self.settings.model, use)
 
@@ -423,6 +442,8 @@ class Service:
             outcome = "the diagnosis was marked wrong"
         elif self.store.has_pull(incident.fingerprint):
             outcome = "this error already has a pull request"
+        elif self._over_budget():
+            outcome = COST_LIMIT
         elif not self.store.try_use_pull(self.settings.max_prs_per_day):
             outcome = "daily pull request limit reached"
         else:
@@ -447,6 +468,10 @@ class Service:
         return "opened"
 
     def _investigate(self, incident: Incident) -> None:
+        if self._over_budget():
+            log.warning("incident %d is not investigated: %s", incident.id, COST_LIMIT)
+            self.store.set_ready(incident.id, {"reason": COST_LIMIT})
+            return
         if not self.store.try_use_investigation(self.settings.max_investigations_per_day):
             self.store.set_ready(incident.id, {"reason": "daily investigation limit reached"})
             return
@@ -489,4 +514,5 @@ def result_of(diagnosis: Diagnosis) -> dict:
         "output_tokens": diagnosis.output_tokens,
         "cache_creation_tokens": diagnosis.cache_creation_tokens,
         "cache_read_tokens": diagnosis.cache_read_tokens,
+        "cost": diagnosis.cost,
     }

@@ -2,7 +2,7 @@
 
 Inci runs on the same server as your app, as its own locked-down user. You need a Linux
 server with systemd and Python 3.11 or newer (Ubuntu 24.04 and Debian 12 both qualify).
-It opens no ports; it only makes outgoing HTTPS requests, and SMTP if you choose email.
+The service opens no ports; it only makes outgoing HTTPS requests, and SMTP if you choose email.
 
 ## 1. Install
 
@@ -32,7 +32,9 @@ sudo nano /etc/inci/inci.env
 | `INCI_JOURNAL_UNITS` | Optional: units that log to journald. See [journald](#journald) |
 | `INCI_SERVICES` | Optional: services to watch for failures and restarts, for example `myapp.service` |
 
-The file is readable by root only. Set a spending limit in your provider's console as well.
+The file is readable by root only. To cap what Inci spends, set
+`INCI_MAX_COST_PER_DAY=5` (US dollars per UTC day). Alerts still arrive after that, without a
+diagnosis. It relies on estimated prices, so set a spending limit in your provider's console as well.
 
 ## 3. Grant read access
 
@@ -63,8 +65,22 @@ sudo inci incidents                              # recent incidents
 sudo inci incidents 12                           # one report
 sudo inci investigate /var/log/myapp/app.log     # diagnose the newest error now
 sudo inci stats                                  # accuracy, cost and noise
+sudo inci ui                                     # the same in a web page, see below
 git pull && sudo deploy/install.sh               # update
 ```
+
+## Web page
+
+`sudo inci ui` serves a read-only page on port 8765 of the server until you press Ctrl+C. Only the
+server itself can reach it, so open a tunnel from your own computer, then visit
+<http://127.0.0.1:8765>:
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 you@your-server
+```
+
+The page has no login. While it runs, other users of the server can open it too. Inci refuses to
+listen on a public address unless you add `--allow-remote`; only do that behind a firewall or VPN.
 
 ## Alert channels
 

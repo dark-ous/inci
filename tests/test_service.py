@@ -657,3 +657,58 @@ def test_ignored_and_failed_work_is_counted_too(world, rules):
     assert world.store.recent()[0].state == "new"
     (row,) = world.store.model_usage()
     assert row.requests > 1
+
+
+def test_the_cost_limit_stops_investigations_but_not_alerts(world):
+    spend(world, input_tokens=250_000)  # one dollar
+    world.start(model_override="claude-opus-5-6", max_cost_per_day=1.5).log("ERROR boom one")
+    world.log("ERROR boom two")
+    asked = len(world.model.used)
+    world.log("ERROR boom three")
+    assert len(world.model.used) == asked and world.store.usage_today().cost == pytest.approx(2)
+    assert [incident.result.get("reason") for incident in world.inbox.sent] == [
+        None,
+        None,
+        "daily cost limit reached",
+    ]
+    world.start(model_override="claude-opus-5-6", max_cost_per_day=1.5).log("ERROR boom four")
+    assert len(world.model.used) == asked  # a restart does not forget
+    world.clock.now += 86_400
+    world.log("ERROR boom five")
+    assert "report" in world.inbox.sent[-1].result
+
+
+def test_a_diagnosis_knows_its_cost(world):
+    spend(world, input_tokens=250_000)
+    world.start(model_override="claude-opus-5-6").log("ERROR boom one")
+    world.start(model_override="mystery-1").log("ERROR boom two")
+    assert [incident.result["cost"] for incident in world.inbox.sent] == [pytest.approx(1), None]
+
+
+def test_unpriced_models_do_not_use_up_the_cost_limit(world):
+    spend(world, input_tokens=250_000)
+    world.start(model_override="mystery-1", max_cost_per_day=0.01).log("ERROR boom one")
+    world.log("ERROR boom two")
+    assert all("report" in incident.result for incident in world.inbox.sent)
+    assert world.store.usage_today().unpriced == 2
+
+
+def test_the_cost_limit_stops_scans_and_keeps_the_lines(world, caplog):
+    world.start(reading="agent", scan_minutes=1e-9, max_cost_per_day=1)
+    world.store.add_usage("scan", "a", 1.0)
+    world.log(QUIET)
+    assert not hasattr(world.model, "used") and world.store.unread()
+    assert "daily cost limit reached" in caplog.text
+    assert world.store.try_use_scan(1)  # the scan was not counted
+
+
+def test_the_cost_limit_stops_drafts(world, monkeypatch):
+    world.start(max_cost_per_day=1).log("ERROR boom")
+    (incident,) = world.inbox.sent
+    monkeypatch.setattr("inci.service.worth_drafting", lambda _: True)
+    monkeypatch.setattr(world.service, "_connect", lambda _: 1 / 0)
+    world.store.add_usage("scan", "a", 1.0)
+    world.store.queue_draft(incident.id)
+    world.tick(1)
+    assert world.store.get(incident.id).draft == "daily cost limit reached"
+    assert world.store.next_draft() is None and world.store.try_use_pull(1)

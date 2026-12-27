@@ -78,6 +78,23 @@ def _count(number: int, one: str, many: str) -> str:
     return f"{number:,} {one if number == 1 else many}"
 
 
+def dollars(cost: float) -> str:
+    return f"${cost:,.2f}" if cost >= 1 else f"${cost:.4f}"
+
+
+def spend_today(store: Store, limit: float = 0) -> str:
+    """What the models cost since midnight UTC, and the daily limit if there is one."""
+    usage = store.usage_today()
+    if not limit and usage.requests and usage.unpriced == usage.requests:
+        return "Today (UTC): unpriced"
+    text = f"Today (UTC): {dollars(usage.cost)}"
+    if limit:
+        text += f" of the {dollars(limit)} daily limit"
+    if usage.unpriced:
+        text += f" + {_count(usage.unpriced, 'request', 'requests')} without a known price"
+    return f"{text}, limit reached" if limit and usage.cost >= limit else text
+
+
 def usage_lines(store: Store) -> list[str]:
     """Tokens and estimated cost of every request to a model, whatever came of it."""
     rows = store.model_usage()
@@ -87,24 +104,23 @@ def usage_lines(store: Store) -> list[str]:
     def total(name: str) -> int:
         return sum(getattr(row, name) for row in rows)
 
-    def dollars(cost: float, unpriced: int, requests: int) -> str:
+    def price(cost: float, unpriced: int, requests: int) -> str:
         if unpriced == requests:
             return "unpriced"
-        text = f"${cost:.2f}" if cost >= 1 else f"${cost:.4f}"
-        return f"{text} + {unpriced} unpriced" if unpriced else text
+        return f"{dollars(cost)} + {unpriced} unpriced" if unpriced else dollars(cost)
 
     lines = [
         f"Tokens: {total('input_tokens'):,} in, {total('cache_creation_tokens'):,} written to "
         f"cache, {total('cache_read_tokens'):,} read from cache, {total('output_tokens'):,} out"
     ]
     requests, unpriced = total("requests"), total("unpriced")
-    lines.append(f"Estimated cost: {dollars(total('cost'), unpriced, requests)}")
+    lines.append(f"Estimated cost: {price(total('cost'), unpriced, requests)}")
     if unpriced:
         names = ", ".join(sorted({row.model for row in rows if row.unpriced}))
         share = f"{unpriced} of {_count(requests, 'request', 'requests')}"
         lines.append(f"Unpriced: {share}, no known price for {names}")
     for row in rows:
-        cost = dollars(row.cost, row.unpriced, row.requests)
+        cost = price(row.cost, row.unpriced, row.requests)
         asked = _count(row.requests, "request", "requests")
         lines.append(f"  {row.kind:13} {row.model:28} {asked}, {cost}")
     return lines
@@ -147,7 +163,7 @@ def _untracked(rows: list[Incident]) -> list[str]:
     ]
 
 
-def stats(store: Store, redact: Redactor | None = None) -> str:
+def stats(store: Store, redact: Redactor | None = None, daily_limit: float = 0) -> str:
     """How good the diagnoses were, what they cost, and what causes most of the noise."""
     redact = redact or Redactor()
     rows = store.diagnoses()
@@ -164,9 +180,12 @@ def stats(store: Store, redact: Redactor | None = None) -> str:
         f"{count:>7}x {' '.join(redact(rule).split())[:100]}"
         for rule, count in store.ignored_rules()
     ]
+    usage = usage_lines(store)
+    if usage or daily_limit:
+        usage.append(spend_today(store, daily_limit))
     sections = [
         _review(rows) if rows else ["No diagnoses yet."],
-        [*usage_lines(store), *_untracked(rows)],
+        [*usage, *_untracked(rows)],
         ["Ignored because of your rules:", *ignored] if ignored else [],
         noise("Noisiest errors:", store.noisiest_errors()),
         noise("Noisiest logs:", store.noisiest_sources()),

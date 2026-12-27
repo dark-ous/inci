@@ -13,7 +13,7 @@ from .base import TIMEOUT, Channel, NotifyError, Sent, Terminal, render_text
 from .digest import digest
 from .discord import Discord, discord_payload
 from .email import Email
-from .feedback import FeedbackError, Reactions, stats, usage_lines, verdict_of
+from .feedback import FeedbackError, Reactions, spend_today, stats, usage_lines, verdict_of
 from .pagerduty import PagerDuty
 from .slack import Slack
 from .telegram import Telegram
@@ -29,6 +29,7 @@ __all__ = [
     "digest",
     "discord_payload",
     "render_text",
+    "spend_today",
     "stats",
     "usage_lines",
     "verdict_of",

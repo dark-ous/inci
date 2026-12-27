@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Inci</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <img src="/logo.svg" alt="" width="28" height="28">
+    <h1>Inci</h1>
+    <span class="quiet">read-only</span>
+    <span id="live" class="live" role="status">Connecting</span>
+  </header>
+  <main>
+    <p id="problem" class="problem" role="alert" hidden></p>
+    <section id="tiles" class="tiles" aria-label="Summary"></section>
+
+    <form id="filters" class="filters" role="search">
+      <input name="q" type="search" placeholder="Search errors and diagnoses" maxlength="200"
+        aria-label="Search">
+      <label>Opened
+        <select name="range">
+          <option value="all">any time</option>
+          <option value="24h">last 24 hours</option>
+          <option value="7d">last 7 days</option>
+          <option value="30d">last 30 days</option>
+        </select>
+      </label>
+      <label>State <select name="state">
+        <option value="">all</option>
+        <option>new</option><option>ready</option><option>sent</option><option>unsent</option>
+        <option>ignored</option><option>grouped</option>
+      </select></label>
+      <label>Confidence <select name="confidence">
+        <option value="">all</option>
+        <option>high</option><option>medium</option><option>low</option>
+        <option value="none">no diagnosis</option>
+      </select></label>
+      <label>Source <select name="source"><option value="">all</option></select></label>
+    </form>
+
+    <section class="card">
+      <h2 id="timeline-title">New incidents</h2>
+      <div id="timeline"></div>
+      <details>
+        <summary>Show as a table</summary>
+        <div id="timeline-table" class="scroll"></div>
+      </details>
+    </section>
+
+    <div id="split" class="split">
+      <section class="card list">
+        <h2 id="count">Incidents</h2>
+        <div id="incidents" class="scroll"></div>
+        <button id="more" type="button" hidden>Show more</button>
+      </section>
+      <article id="detail" class="card detail" aria-label="Incident" tabindex="-1" hidden></article>
+    </div>
+
+    <section id="extras" class="extras" aria-label="Quality, cost and noise"></section>
+  </main>
+  <div id="tip" class="tip" aria-hidden="true" hidden></div>
+  <noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

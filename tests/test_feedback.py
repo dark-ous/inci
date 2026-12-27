@@ -3,7 +3,7 @@ import pytest
 
 from inci.agent.investigate import _briefing
 from inci.notify import Notifier
-from inci.notify.feedback import POLL_SECONDS, Reactions, stats, verdict_of
+from inci.notify.feedback import POLL_SECONDS, Reactions, spend_today, stats, verdict_of
 from inci.redact import Redactor
 from inci.sources.detector import make_event
 from inci.store import Store
@@ -159,6 +159,20 @@ def test_stats_say_what_has_no_price(store):
     text = stats(store)
     assert "Estimated cost: $2.50 + 1 unpriced" in text
     assert "Unpriced: 1 of 2 requests, no known price for mystery-1" in text
+
+
+def test_stats_show_today_and_the_limit(store):
+    assert "Today (UTC): $0.0000 of the $5.00 daily limit" in stats(store, daily_limit=5)
+    store.add_usage("draft", "claude-opus-5-6", 4.5, 500)
+    assert stats(store).splitlines()[-1] == "Today (UTC): $4.50"
+    store.add_usage("draft", "mystery-1", None, 500)
+    store.add_usage("draft", "claude-opus-5-6", 0.5, 500)
+    assert spend_today(store, 5) == (
+        "Today (UTC): $5.00 of the $5.00 daily limit + 1 request without a known price, "
+        "limit reached"
+    )
+    store._clock.now += 86_400
+    assert stats(store).splitlines()[-1] == "Today (UTC): $0.0000"
 
 
 def test_stats_do_not_price_diagnoses_from_older_versions(store):

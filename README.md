@@ -115,7 +115,8 @@ their folder:
   models cost, or "All quiet".
 - **Alerts stay current.** On Discord, the message is updated in place when the error keeps
   repeating, a draft pull request is opened or someone reviews the diagnosis. This needs no bot.
-- **Still alerts without a diagnosis** if the model is down or the daily limit is reached.
+- **Still alerts without a diagnosis** if the model is down or a daily limit is reached,
+  including your own limit in dollars (`INCI_MAX_COST_PER_DAY`).
 - **A backup model** takes over when the main one is overloaded, slow or out of quota.
 - **Claude or Gemini**, switched with one line in `.env`.
 
@@ -130,6 +131,12 @@ inci feedback 12 wrong "the cache was full, not the database"
 The next time that error appears, the agent sees your correction. `inci stats` shows how often
 diagnoses were right, by confidence and by model. It also shows the tokens used, the estimated cost,
 what your rules silenced, and which errors and logs make the most noise.
+
+### You can look inside
+
+`inci ui` opens a small web page on your computer with every incident, its evidence, how often
+diagnoses were right and what they cost today. It updates by itself, can only read, and needs
+nothing extra installed. On a server, reach it through [an SSH tunnel](docs/DEPLOY.md#web-page).
 
 <sub>The pictures and video are illustrations, based on a failure from the benchmark.</sub>
 
@@ -169,6 +176,7 @@ Without an alert channel, the report is printed in terminal 1.
 | `inci incidents` | List recent incidents, or show one by number |
 | `inci feedback 12 right` | Say if a diagnosis was `right` or `wrong`, with an optional note |
 | `inci stats` | Show how often diagnoses were right, what they cost, and the noisiest errors |
+| `inci ui` | Show incidents, accuracy and cost in a local web page |
 | `inci pr 12` | Draft a pull request yourself, after you approve the diff |
 
 To run it for real, follow **[the VPS guide](docs/DEPLOY.md)**. It takes one install script and
@@ -190,7 +198,8 @@ sets up a locked-down systemd service.
 | Container access is too powerful | No Docker socket and no `kubectl`. Docker goes through a filter that allows only listing containers and reading logs; Kubernetes uses an account that cannot see secrets or change anything |
 | A bad or malicious code change | Pull requests are always drafts, so a person merges them. Changes are small, their syntax is checked, and hidden files such as `.github` are off limits. Automatic drafts skip your CI, so unreviewed code does not run there |
 | Log data in a public repository | Pull requests leave out the log lines. Automatic ones in a public repository leave out the root cause as well |
-| Runaway cost | Daily limits for investigations and AI readings, a step limit and grouping |
+| Runaway cost | Daily limits for investigations, AI readings and dollars, a step limit and grouping |
+| The web page shows logs to others | It listens on this computer only unless you insist, opens the database read-only, masks secrets and treats logs as plain text |
 
 Masking works by pattern, so it cannot catch every secret. Log excerpts and source code are
 sent to the provider you choose, so check that your data allows that. The `agent` and `both`
@@ -228,6 +237,10 @@ Results are not published yet.
 - A digest is sent once. A channel that is down at that moment misses it, unless all of them are.
 - Costs are estimates from a [price list](src/inci/llm/cost.py) in the code, which has to be updated
   by hand. Models that are not in it are shown as unpriced. Your provider's bill is what counts.
+- `INCI_MAX_COST_PER_DAY` uses the same estimates, so it cannot count unpriced models. It is checked
+  before each piece of work, so the last one can end a little above it, and it does not stop
+  commands you run yourself, such as `inci pr`.
+- `inci ui` has no login. Other users of the same computer can open the page while it runs.
 
 ## Development
 

@@ -4,8 +4,10 @@ import argparse
 import grp
 import logging
 import os
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -13,13 +15,14 @@ from pydantic import ValidationError
 
 from .agent import Ignored, RulesError, read_rules
 from .config import Settings
-from .llm import LLMError, start_session
+from .llm import LLMError, estimate_cost, start_session
 from .notify import (
     FeedbackError,
     Notifier,
     NotifyError,
     Reactions,
     render_text,
+    spend_today,
     stats,
     usage_lines,
 )
@@ -28,6 +31,7 @@ from .redact import Redactor
 from .service import Service, result_of
 from .sources import ContainerError, Detector, JournalError, service_state
 from .store import Store
+from .web import UIServer, is_loopback
 
 
 def load_settings() -> Settings:
@@ -158,6 +162,21 @@ def check(settings: Settings, live: bool) -> int:
     folder = settings.db_path.resolve().parent
     writable = os.access(folder, os.W_OK)
     show("ok" if writable else "FAIL", f"state folder {folder}")
+
+    limit = settings.max_cost_per_day
+    try:
+        path = settings.db_path
+        with closing(Store(path, read_only=True) if path.exists() else Store(":memory:")) as spent:
+            reached = 0 < limit <= spent.usage_today().cost
+            show("warn" if reached else "ok", f"model cost: {spend_today(spent, limit)}")
+    except sqlite3.Error as error:
+        show("warn", f"cannot read what the models cost today: {error}")
+    models = [settings.model, settings.backup_model]
+    if settings.reading != "rules":
+        models.append(settings.scan_model)
+    for model in dict.fromkeys(filter(None, models)) if limit else []:
+        if estimate_cost(model) is None:
+            show("warn", f"INCI_MAX_COST_PER_DAY cannot count {model}, whose price is not known")
 
     channels = Notifier(settings, Redactor(settings.secrets)).channels
     if channels:
@@ -295,6 +314,42 @@ def draft_pull(settings: Settings, incident_id: int) -> int:
     return 0
 
 
+def serve_ui(settings: Settings, host: str, port: int, allow_remote: bool) -> int:
+    """Serve the web page until Ctrl+C."""
+    if not is_loopback(host) and not allow_remote:
+        print(
+            f"Refusing to listen on {host or 'every address'}: the page has no login. "
+            "Use an SSH tunnel, or add --allow-remote if only people you trust can reach it.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        server = UIServer(settings, host, port)
+    except OSError as error:
+        reason = error.strerror or error
+        print(f"Cannot listen on {host} port {port}: {reason}", file=sys.stderr)
+        return 1
+    with server:
+        port = server.server_address[1]
+        if not is_loopback(host):
+            print("Warning: anyone who can reach this address can read your incidents.")
+        print(f"Inci is at {server.url} (read-only, stop with Ctrl+C)")
+        print("From another computer, run this there and open the same port on 127.0.0.1:")
+        print(f"  ssh -N -L {port}:{server.tunnel_target} <server>", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print()
+    return 0
+
+
+def _port(text: str) -> int:
+    port = int(text)
+    if not 0 <= port <= 65535:
+        raise ValueError
+    return port
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="inci", description="A read-only on-call agent.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -316,6 +371,14 @@ def main() -> None:
     pull_parser = commands.add_parser("pr", help="draft a pull request with a fix")
     pull_parser.add_argument("id", type=int)
     commands.add_parser("stats", help="show how good the diagnoses were, and what they cost")
+    ui_parser = commands.add_parser("ui", help="show incidents and costs in a local web page")
+    ui_parser.add_argument("--host", default="127.0.0.1", help="address to listen on")
+    ui_parser.add_argument("--port", type=_port, default=8765, help="0 picks a free one")
+    ui_parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="allow a --host that other computers can reach; there is no login",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -335,10 +398,13 @@ def main() -> None:
         raise SystemExit(give_feedback(settings, args.id, args.verdict, args.note))
     if args.command == "pr":
         raise SystemExit(draft_pull(settings, args.id))
+    if args.command == "ui":
+        raise SystemExit(serve_ui(settings, args.host, args.port, args.allow_remote))
     if args.command == "stats":
         exists = settings.db_path.exists()
         redact = Redactor(settings.secrets)
-        print(stats(Store(settings.db_path), redact) if exists else "No diagnoses yet.")
+        limit = settings.max_cost_per_day
+        print(stats(Store(settings.db_path), redact, limit) if exists else "No diagnoses yet.")
         return
     logs = settings.log_patterns or settings.journal_unit_names or settings.service_names
     if not (logs or settings.docker_patterns or settings.k8s_patterns):

@@ -1,12 +1,13 @@
-"""SQLite state: file positions, incidents and the daily investigation count."""
+"""SQLite state: file positions, incidents, daily limits and what the models cost."""
 
 import json
+import re
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
@@ -26,6 +27,19 @@ _SELECT = (
     "LEFT JOIN pulls ON pulls.incident_id = incidents.id "
     "LEFT JOIN drafts ON drafts.incident_id = incidents.id "
     "LEFT JOIN storms ON storms.incident_id = incidents.id "
+)
+# What a search looks at. The same fields as `searched` in web/data.py.
+_SEARCHED = " || char(10) || ".join(
+    [
+        "source",
+        "signature",
+        "text",
+        "COALESCE(note, '')",
+        *(
+            f"COALESCE(json_extract(result, '$.{field}'), '')"
+            for field in ("reason", "report.title", "report.root_cause", "report.suggested_fix")
+        ),
+    ]
 )
 _IGNORED = "ignored because of your rule: "
 # An alert is updated when its error was seen this often. After that, each time it doubles.
@@ -128,6 +142,16 @@ CREATE TABLE IF NOT EXISTS model_usage (
     cost REAL NOT NULL,                     -- US dollars, at the price of the day
     PRIMARY KEY (kind, model)
 );
+CREATE TABLE IF NOT EXISTS daily_usage (    -- the same, but for each UTC day
+    day TEXT PRIMARY KEY,
+    requests INTEGER NOT NULL,
+    unpriced INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_creation_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cost REAL NOT NULL
+);
 """
 
 
@@ -213,19 +237,25 @@ class OutdatedAlert:
     attempts: int
 
 
-@dataclass(frozen=True)
-class ModelUsage:
+@dataclass(frozen=True, kw_only=True)
+class Usage:
+    """Requests to models, and their estimated cost in US dollars."""
+
+    requests: int = 0
+    unpriced: int = 0  # requests that are missing from the cost
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
+    cost: float = 0.0
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelUsage(Usage):
     """Everything one model did for one kind of work."""
 
     kind: str
     model: str
-    requests: int
-    unpriced: int
-    input_tokens: int
-    output_tokens: int
-    cache_creation_tokens: int
-    cache_read_tokens: int
-    cost: float
 
 
 def next_milestone(count: int) -> int:
@@ -248,15 +278,44 @@ def _delay(attempts: int) -> float:
     return min(30 * 2 ** (attempts - 1), 1800)
 
 
+def _connect(path: Path | str, uri: bool = False) -> sqlite3.Connection:
+    return sqlite3.connect(path, isolation_level=None, timeout=10, check_same_thread=False, uri=uri)
+
+
+def _connect_read_only(path: Path | str) -> sqlite3.Connection:
+    """Open a database that exists, without being able to change it."""
+    path = Path(path).resolve()
+    uri = f"{path.as_uri()}?mode=ro"
+    db = _connect(uri, uri=True)
+    try:
+        try:
+            db.execute("SELECT 1 FROM sqlite_master").fetchone()
+        except sqlite3.OperationalError:
+            # Even reading needs a -wal file next to the database. If there is none and it cannot be
+            # created, as in a read-only folder, then nobody is writing and it is not needed.
+            if Path(f"{path}-wal").exists():
+                raise
+            db.close()
+            db = _connect(f"{uri}&immutable=1", uri=True)
+        db.execute("PRAGMA query_only = ON")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
 class Store:
     """Safe to share between threads: every public method holds the lock until it is done."""
 
-    def __init__(self, path: Path | str, clock: Callable[[], float] = time.time):
+    def __init__(
+        self, path: Path | str, clock: Callable[[], float] = time.time, read_only: bool = False
+    ):
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(path, isolation_level=None, timeout=10, check_same_thread=False)
+        self._db = _connect_read_only(path) if read_only else _connect(path)
         self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.executescript(_SCHEMA)
+        if not read_only:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.executescript(_SCHEMA)
         self._clock = clock
 
     @contextmanager
@@ -721,22 +780,39 @@ class Store:
         cache_read_tokens: int = 0,
     ) -> None:
         """Count one request to a model. A cost of None means that its price is not known."""
-        columns = [field.name for field in fields(ModelUsage)]
-        added = ", ".join(f"{name}={name}+excluded.{name}" for name in columns[2:])
-        self._db.execute(
-            f"INSERT INTO model_usage ({', '.join(columns)}) VALUES (?,?,1,?,?,?,?,?,?) "  # noqa: S608
-            f"ON CONFLICT(kind, model) DO UPDATE SET {added}",
-            (
-                kind,
-                model,
-                cost is None,
-                input_tokens,
-                output_tokens,
-                cache_creation_tokens,
-                cache_read_tokens,
-                cost or 0.0,
-            ),
+        usage = Usage(
+            requests=1,
+            unpriced=int(cost is None),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cost=cost or 0.0,
         )
+        with self._transaction():
+            self._add_usage("model_usage", {"kind": kind, "model": model}, usage)
+            self._add_usage("daily_usage", {"day": self._today()}, usage)
+
+    def _add_usage(self, table: str, key: dict[str, str], usage: Usage) -> None:
+        added = asdict(usage)
+        columns = ", ".join([*key, *added])
+        marks = ",".join("?" * (len(key) + len(added)))
+        sums = ", ".join(f"{name}={name}+excluded.{name}" for name in added)
+        self._db.execute(
+            f"INSERT INTO {table} ({columns}) VALUES ({marks}) "  # noqa: S608
+            f"ON CONFLICT({', '.join(key)}) DO UPDATE SET {sums}",
+            (*key.values(), *added.values()),
+        )
+
+    @_locked
+    def usage_today(self) -> Usage:
+        """Everything since midnight UTC, also from before a restart."""
+        columns = ", ".join(field.name for field in fields(Usage))
+        row = self._db.execute(
+            f"SELECT {columns} FROM daily_usage WHERE day=?",  # noqa: S608
+            (self._today(),),
+        ).fetchone()
+        return Usage(**dict(row)) if row else Usage()
 
     @_locked
     def model_usage(self) -> list[ModelUsage]:
@@ -769,6 +845,65 @@ class Store:
             "SELECT source, SUM(count) AS seen, COUNT(*) AS incidents FROM incidents "
             "GROUP BY source ORDER BY seen DESC, source LIMIT ?",
             (limit,),
+        )
+        return [tuple(row) for row in rows]
+
+    @_locked
+    def states(self) -> list[tuple[str, int, int]]:
+        """(state, incidents, times an error was seen in them), most first."""
+        rows = self._db.execute(
+            "SELECT state, COUNT(*) AS total, SUM(count) FROM incidents "
+            "GROUP BY state ORDER BY total DESC, state"
+        )
+        return [tuple(row) for row in rows]
+
+    @_locked
+    def sources(self) -> list[str]:
+        rows = self._db.execute("SELECT DISTINCT source FROM incidents ORDER BY source")
+        return [row["source"] for row in rows]
+
+    @_locked
+    def verdicts(self) -> list[tuple[str, str, str | None, int]]:
+        """(confidence, model, verdict or None, how many) of all diagnoses."""
+        rows = self._db.execute(
+            "SELECT json_extract(result, '$.report.confidence') AS confidence, "
+            "COALESCE(json_extract(result, '$.model'), 'unknown') AS model, verdict, COUNT(*) "
+            "FROM incidents LEFT JOIN feedback ON incident_id=id "
+            "WHERE json_extract(result, '$.report') IS NOT NULL "
+            "GROUP BY 1, 2, 3 ORDER BY COUNT(*) DESC, 1, 2"
+        )
+        return [tuple(row) for row in rows]
+
+    @_locked
+    def find(
+        self,
+        state: str = "",
+        confidence: str = "",
+        sources: list[str] | None = None,
+        text: str = "",
+    ) -> list[tuple[int, float]]:
+        """(id, time it opened) of the matching incidents, newest first.
+
+        The confidence "none" stands for incidents without a diagnosis.
+        """
+        where, values = ["1"], []
+        if state:
+            where.append("state=?")
+            values.append(state)
+        if confidence:
+            where.append("COALESCE(json_extract(result, '$.report.confidence'), 'none')=?")
+            values.append(confidence)
+        if sources is not None:
+            where.append(f"source IN ({','.join('?' * len(sources))})")
+            values += sources
+        if text:
+            escaped = re.sub(r"([\\%_])", r"\\\1", text)
+            where.append(f"({_SEARCHED}) LIKE ? ESCAPE '\\'")
+            values.append(f"%{escaped}%")
+        rows = self._db.execute(
+            "SELECT id, first_seen FROM incidents LEFT JOIN feedback ON incident_id=id "  # noqa: S608
+            f"WHERE {' AND '.join(where)} ORDER BY id DESC",
+            values,
         )
         return [tuple(row) for row in rows]
 
@@ -822,8 +957,11 @@ class Store:
     def try_use_scan(self, limit: int) -> bool:
         return self._try_use("scan ", limit)
 
+    def _today(self) -> str:
+        return datetime.fromtimestamp(self._clock(), UTC).date().isoformat()
+
     def _try_use(self, kind: str, limit: int) -> bool:
-        day = kind + datetime.fromtimestamp(self._clock(), UTC).date().isoformat()
+        day = kind + self._today()
         self._db.execute("INSERT OR IGNORE INTO usage VALUES (?, 0)", (day,))
         cursor = self._db.execute(
             "UPDATE usage SET investigations=investigations+1 WHERE day=? AND investigations<?",
